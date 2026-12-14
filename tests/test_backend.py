@@ -87,8 +87,8 @@ def test_fastapi_routes_and_auth_guards():
     assert client.get("/api/analytics/summary").status_code == 401
     assert client.get("/api/sync").status_code == 401
 
-    # Verify Vercel ASGI entrypoint imports cleanly
-    from api.index import app as vercel_app
+    # Verify Vercel native FastAPI entrypoint imports cleanly
+    from main import app as vercel_app
     assert vercel_app is app
 
 
