@@ -1,0 +1,26 @@
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# Local sample CSV with real phone numbers (keep private, do not push to public git)
+Demo csv.csv
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Android local config & build outputs
+android_app/local.properties
+android_app/.gradle/
+android_app/build/
+android_app/app/build/
+android_app/.idea/
+*.keystore
+*.jks
+
+# Vercel local metadata
+.vercel/

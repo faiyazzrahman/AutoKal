@@ -1,0 +1,5 @@
+-r requirements.txt
+pywebview==6.2.1
+pytest==9.2.0
+supabase==2.34.1
+websockets==15.0.1

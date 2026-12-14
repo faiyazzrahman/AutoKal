@@ -1,0 +1,168 @@
+"""Automated tests for AutoKal backend, phone normalizer, Demo CSV engine, and API."""
+from io import BytesIO
+from pathlib import Path
+import openpyxl
+from fastapi.testclient import TestClient
+
+from backend.config import BASE_DIR
+from backend.main import app
+from backend.phone_utils import (
+    export_leads_to_csv,
+    normalize_phone,
+    parse_csv_leads,
+    parse_spreadsheet_leads,
+)
+
+
+def test_normalize_phone_variants():
+    assert normalize_phone("+880 1824-861730") == ("01824861730", "Valid")
+    assert normalize_phone("8801712345678") == ("01712345678", "Valid")
+    assert normalize_phone("1914631054") == ("01914631054", "Valid")
+    assert normalize_phone("01626-765909") == ("01626765909", "Valid")
+    assert normalize_phone("⚠️ MANUAL INPUT NEEDED") == ("", "Manual Input Needed")
+    assert normalize_phone("") == ("", "Missing")
+    assert normalize_phone("12345")[1] == "Invalid"
+    assert normalize_phone("+14155552671") == ("+14155552671", "Valid")
+
+
+def test_parse_demo_csv_and_roundtrip_export():
+    demo_path = Path(BASE_DIR) / "Demo csv.csv"
+    assert demo_path.exists(), "Demo csv.csv should exist in workspace root"
+
+    csv_text = demo_path.read_text(encoding="utf-8-sig")
+    leads = parse_csv_leads(csv_text, default_source_file=demo_path.name)
+
+    assert len(leads) == 87
+    valid = [r for r in leads if r["number_status"] == "Valid"]
+    manual = [r for r in leads if r["number_status"] == "Manual Input Needed"]
+    missing = [r for r in leads if r["number_status"] == "Missing"]
+
+    assert len(valid) == 80
+    assert len(manual) == 6
+    assert len(missing) == 1
+    assert leads[0]["name"] == "Chad"
+    assert leads[0]["number"] == "01824861730"
+    assert leads[0]["coaching_center"] == "Diction Coaching"
+    assert leads[0]["school"] == "Police Smrity School"
+    assert leads[0]["grade"] == "SSC 27"
+
+    # Duplicate detection against existing set
+    leads_with_dupes = parse_csv_leads(
+        csv_text,
+        default_source_file=demo_path.name,
+        existing_numbers={"01824861730"},
+    )
+    assert leads_with_dupes[0]["duplicate_number"] is True
+    assert leads_with_dupes[1]["duplicate_number"] is False
+
+    # Round-trip CSV export matches exact header structure
+    exported = export_leads_to_csv(leads)
+    first_line = exported.splitlines()[0]
+    assert first_line.startswith("Coaching Center,School,Grade,Group,Source File,Source Row,SL,Name,Number Raw,Number,Number Status,Duplicate Number,Comment,Contact Type,Call Status,Attempts")
+    assert len(exported.splitlines()) == 88
+
+
+def test_fastapi_routes_and_auth_guards():
+    client = TestClient(app)
+
+    r_health = client.get("/api/health")
+    assert r_health.status_code == 200
+    body = r_health.json()
+    assert body["status"] == "ok"
+    assert body["demo_csv_available"] is True
+
+    r_index = client.get("/")
+    assert r_index.status_code == 200
+    assert "AutoKal" in r_index.text
+
+    r_css = client.get("/static/styles.css")
+    assert r_css.status_code == 200
+
+    r_js = client.get("/static/app.js")
+    assert r_js.status_code == 200
+
+    # Auth guards must reject unauthenticated requests
+    assert client.get("/api/leads").status_code == 401
+    assert client.get("/api/devices").status_code == 401
+    assert client.get("/api/analytics/summary").status_code == 401
+    assert client.get("/api/sync").status_code == 401
+
+    # Verify Vercel ASGI entrypoint imports cleanly
+    from api.index import app as vercel_app
+    assert vercel_app is app
+
+
+def test_multisheet_xlsx_and_core_only_blank_fields():
+    wb = openpyxl.Workbook()
+
+    # Sheet 1: has banner title row + extra columns that must be left blank + Excel float phone
+    ws1 = wb.active
+    ws1.title = "SSC 27 Batch A"
+    ws1.append(["Diction Coaching Marketing Sheet"])
+    ws1.append(["Coaching Center", "SL", "Student Name", "Mobile", "School", "Class", "Group", "Comment"])
+    ws1.append(["Diction Coaching", 1, "Rahim", 1824861730.0, "Police Smrity School", "SSC 27", "Science", "Old note"])
+    ws1.append(["Diction Coaching", 2, "Karim", "+880 1711-223344", "Viqarunnisa", "SSC 27", "Commerce", "Ignore me"])
+
+    # Sheet 2: different header order + duplicate number from Sheet 1 + missing number
+    ws2 = wb.create_sheet("HSC 26 Batch B")
+    ws2.append(["Name", "Phone Number", "Institution", "Grade", "Contact Type"])
+    ws2.append(["Nabila", "01824861730", "Notre Dame", "HSC 26", "Father"])
+    ws2.append(["NoPhone", "", "Ideal School", "HSC 26", "Student"])
+
+    # Sheet 3: empty sheet (should be gracefully skipped)
+    wb.create_sheet("Empty Sheet")
+
+    buf = BytesIO()
+    wb.save(buf)
+    xlsx_bytes = buf.getvalue()
+
+    leads, sheets = parse_spreadsheet_leads(xlsx_bytes, "multi_batch.xlsx", only_core_fields=True)
+    assert sheets == ["SSC 27 Batch A", "HSC 26 Batch B"]
+    assert len(leads) == 4
+
+    # Verify ONLY Name, Number, School, Grade are kept and all other fields are blank
+    r0 = leads[0]
+    assert r0["name"] == "Rahim"
+    assert r0["number"] == "01824861730"
+    assert r0["number_status"] == "Valid"
+    assert r0["school"] == "Police Smrity School"
+    assert r0["grade"] == "SSC 27"
+    assert r0["duplicate_number"] is True  # duplicated across Sheet 1 & Sheet 2!
+    assert r0["coaching_center"] == ""
+    assert r0["group_name"] == ""
+    assert r0["comment"] == ""
+    assert r0["contact_type"] == ""
+    assert r0["source_file"] == ""
+    assert r0["sl"] is None
+    assert r0["call_status"] == "Pending"
+    assert r0["attempts"] == 0
+
+    r2 = leads[2]
+    assert r2["name"] == "Nabila"
+    assert r2["number"] == "01824861730"
+    assert r2["school"] == "Notre Dame"
+    assert r2["grade"] == "HSC 26"
+    assert r2["duplicate_number"] is True
+    assert r2["contact_type"] == ""
+
+    r3 = leads[3]
+    assert r3["name"] == "NoPhone"
+    assert r3["number"] == ""
+    assert r3["number_status"] == "Missing"
+
+    # Also test Demo csv.csv in core-only mode leaves Coaching Center / Group / Source File blank
+    demo_bytes = (Path(BASE_DIR) / "Demo csv.csv").read_bytes()
+    csv_leads, csv_sheets = parse_spreadsheet_leads(demo_bytes, "Demo csv.csv", only_core_fields=True)
+    assert len(csv_leads) == 87
+    assert csv_leads[0]["name"] == "Chad"
+    assert csv_leads[0]["number"] == "01824861730"
+    assert csv_leads[0]["school"] == "Police Smrity School"
+    assert csv_leads[0]["grade"] == "SSC 27"
+    assert csv_leads[0]["coaching_center"] == ""
+    assert csv_leads[0]["group_name"] == ""
+    assert csv_leads[0]["source_file"] == ""
+    assert csv_leads[0]["sl"] is None
+    # Verify Manual Input Needed row still classified accurately without matching Number Status column
+    manual_rows = [l for l in csv_leads if l["number_status"] == "Manual Input Needed"]
+    assert len(manual_rows) == 6
+
