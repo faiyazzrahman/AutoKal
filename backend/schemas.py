@@ -94,7 +94,7 @@ class DialRequest(BaseModel):
 
 class CallControlRequest(BaseModel):
     device_id: str
-    command: Literal["END_CALL", "TOGGLE_SPEAKER", "TOGGLE_MUTE", "PING"]
+    command: Literal["END_CALL", "ANSWER_CALL", "REJECT_CALL", "TOGGLE_SPEAKER", "TOGGLE_MUTE", "PING"]
     lead_id: int | None = None
     payload: dict[str, Any] = Field(default_factory=dict)
 

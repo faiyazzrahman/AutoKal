@@ -19,7 +19,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import BASE_DIR, settings
@@ -189,13 +189,37 @@ def _build_lead_filter_params(
 
 # ── Health & Public Config ────────────────────────────────────────────────────
 
+APK_FILENAME = "AutoKal-Caller-v1.0.2.apk"
+
+
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "supabase_url": settings.SUPABASE_URL,
         "demo_csv_available": settings.DEMO_CSV_PATH.exists(),
+        "apk_version": "1.0.2",
+        "apk_download_url": "/api/download/apk",
     }
+
+
+@app.get("/api/download/apk")
+async def download_android_apk():
+    """Download the latest AutoKal Android Caller APK directly from Supabase Storage CDN (or local build)."""
+    if settings.SUPABASE_URL:
+        public_url = (
+            f"{settings.SUPABASE_URL}/storage/v1/object/public/releases/{APK_FILENAME}"
+            f"?download={APK_FILENAME}"
+        )
+        return RedirectResponse(url=public_url, status_code=302)
+    local_apk = BASE_DIR / "android_app" / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk"
+    if local_apk.exists():
+        return FileResponse(
+            str(local_apk),
+            media_type="application/vnd.android.package-archive",
+            filename=APK_FILENAME,
+        )
+    raise HTTPException(status_code=404, detail="Android APK is not available yet")
 
 
 # ── Auth Endpoints ────────────────────────────────────────────────────────────
@@ -990,7 +1014,7 @@ async def control_call(
             },
         )
         force_cleared = False
-        if body.command == "END_CALL":
+        if body.command in ("END_CALL", "REJECT_CALL"):
             dev_rows, _ = await sb.select(
                 auth.token,
                 "devices",
@@ -1237,6 +1261,26 @@ async def _fetch_sync_snapshot(token: str, user_id: str) -> dict[str, Any]:
     )
     latest_log = active_logs[0] if active_logs else None
 
+    incoming_lead = None
+    if latest_log and latest_log.get("direction") == "inbound" and latest_log.get("state") in ("ringing", "active"):
+        lead_id = latest_log.get("lead_id")
+        if lead_id:
+            lrows, _ = await sb.select(
+                token,
+                "leads",
+                {"id": f"eq.{lead_id}", "select": "id,name,number,coaching_center,school,grade,group_name,call_status,comment,attempts", "limit": "1"},
+            )
+            incoming_lead = lrows[0] if lrows else None
+        elif latest_log.get("phone_number"):
+            norm, status = normalize_phone(latest_log["phone_number"])
+            if norm and status == "Valid":
+                lrows, _ = await sb.select(
+                    token,
+                    "leads",
+                    {"number": f"eq.{norm}", "select": "id,name,number,coaching_center,school,grade,group_name,call_status,comment,attempts", "order": "attempts.desc,id.desc", "limit": "1"},
+                )
+                incoming_lead = lrows[0] if lrows else None
+
     cmds, _ = await sb.select(
         token,
         "call_commands",
@@ -1252,6 +1296,7 @@ async def _fetch_sync_snapshot(token: str, user_id: str) -> dict[str, Any]:
         "type": "sync",
         "devices": devices,
         "latest_call": latest_log,
+        "incoming_lead": incoming_lead,
         "recent_commands": cmds,
         "server_time": datetime.now(timezone.utc).isoformat(),
     }

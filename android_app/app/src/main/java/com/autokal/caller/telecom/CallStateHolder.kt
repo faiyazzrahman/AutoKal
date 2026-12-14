@@ -14,6 +14,8 @@ data class ActiveCallUiState(
     val leadMeta: String = "",
     val phoneNumber: String = "",
     val simSlot: Int = 0,
+    val direction: String = "outbound", // outbound, inbound
+    val isCallbackMatch: Boolean = false,
     val state: String = "idle", // idle, initiating, dialing, ringing, active, disconnected
     val startedAtMs: Long = 0L,
     val answeredAtMs: Long? = null,
@@ -44,6 +46,8 @@ object CallStateHolder {
         leadMeta: String,
         phoneNumber: String,
         simSlot: Int,
+        direction: String = "outbound",
+        isCallbackMatch: Boolean = false,
     ) {
         _call.value = ActiveCallUiState(
             inCall = true,
@@ -53,12 +57,32 @@ object CallStateHolder {
             leadMeta = leadMeta,
             phoneNumber = phoneNumber,
             simSlot = simSlot,
-            state = "initiating",
+            direction = direction,
+            isCallbackMatch = isCallbackMatch,
+            state = if (direction == "inbound") "ringing" else "initiating",
             startedAtMs = System.currentTimeMillis(),
             answeredAtMs = null,
             muted = false,
             speaker = false,
         )
+    }
+
+    fun attachCallContext(
+        callLogId: Long? = null,
+        leadId: Long? = null,
+        leadName: String? = null,
+        leadMeta: String? = null,
+        isCallbackMatch: Boolean? = null,
+    ) {
+        _call.update { cur ->
+            cur.copy(
+                callLogId = callLogId ?: cur.callLogId,
+                leadId = leadId ?: cur.leadId,
+                leadName = if (!leadName.isNullOrBlank()) leadName else cur.leadName,
+                leadMeta = if (!leadMeta.isNullOrBlank()) leadMeta else cur.leadMeta,
+                isCallbackMatch = isCallbackMatch ?: cur.isCallbackMatch,
+            )
+        }
     }
 
     fun updateCallState(newState: String, numberFallback: String? = null) {

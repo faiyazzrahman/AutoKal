@@ -262,6 +262,35 @@ class AutoKalBridgeService : Service() {
                 }
             }
 
+            "ANSWER_CALL" -> {
+                val res = SimManager.answerCall(applicationContext, enableSpeaker = cmd.speakerOn)
+                res.onSuccess {
+                    supabase.updateCommandStatus(cmd.id, "executed")
+                    CallStateHolder.logEvent("Answered incoming call remotely${if (cmd.speakerOn) " (Speaker)" else ""}")
+                }.onFailure { err ->
+                    supabase.updateCommandStatus(cmd.id, "failed", err.message)
+                    CallStateHolder.logEvent("Answer call failed: ${err.message}")
+                }
+            }
+
+            "REJECT_CALL" -> {
+                val res = SimManager.rejectCall(applicationContext)
+                val devId = store.deviceId
+                res.onSuccess {
+                    supabase.updateCommandStatus(cmd.id, "executed")
+                    CallStateHolder.logEvent("Declined incoming call remotely")
+                }.onFailure { err ->
+                    supabase.updateCommandStatus(cmd.id, "executed", err.message)
+                    CallStateHolder.logEvent("Decline reconciled: ${err.message}")
+                }
+                if (!AutoKalInCallService.hasActiveCall()) {
+                    CallStateHolder.updateCallState("disconnected")
+                    if (!devId.isNullOrBlank()) {
+                        supabase.closeStaleOpenCallLogs(devId)
+                    }
+                }
+            }
+
             "TOGGLE_MUTE" -> {
                 val nextMute = !CallStateHolder.call.value.muted
                 SimManager.toggleMuteFallback(applicationContext, nextMute)

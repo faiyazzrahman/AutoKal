@@ -78,6 +78,8 @@ class InCallActivity : ComponentActivity() {
                     leadMeta = callState.leadMeta,
                     phoneNumber = callState.phoneNumber,
                     simSlot = callState.simSlot,
+                    direction = callState.direction,
+                    isCallbackMatch = callState.isCallbackMatch,
                     callState = callState.state,
                     answeredAtMs = callState.answeredAtMs,
                     muted = callState.muted,
@@ -92,8 +94,14 @@ class InCallActivity : ComponentActivity() {
                         SimManager.toggleSpeakerFallback(this, next)
                         CallStateHolder.setAudioFlags(speaker = next)
                     },
-                    onAnswer = { AutoKalInCallService.answerIncomingCall() },
-                    onEndCall = { SimManager.endCall(this) },
+                    onAnswer = { SimManager.answerCall(this) },
+                    onEndCall = {
+                        if (callState.state == "ringing" && callState.direction == "inbound") {
+                            SimManager.rejectCall(this)
+                        } else {
+                            SimManager.endCall(this)
+                        }
+                    },
                     onDtmf = { digit -> AutoKalInCallService.playDtmf(digit) },
                 )
             }
@@ -107,6 +115,8 @@ private fun InCallScreen(
     leadMeta: String,
     phoneNumber: String,
     simSlot: Int,
+    direction: String,
+    isCallbackMatch: Boolean,
     callState: String,
     answeredAtMs: Long?,
     muted: Boolean,
@@ -154,12 +164,17 @@ private fun InCallScreen(
         ) {
             // Top Identity Block
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                val headerPrefix = when {
+                    direction == "inbound" && isCallbackMatch -> "CALL BACK"
+                    direction == "inbound" -> "INCOMING"
+                    else -> "AUTOKAL • SIM ${simSlot + 1}"
+                }
                 Surface(
                     color = badgeColor.copy(alpha = 0.18f),
                     shape = RoundedCornerShape(999.dp),
                 ) {
                     Text(
-                        text = "AUTOKAL • SIM ${simSlot + 1} • $timerText",
+                        text = "$headerPrefix • $timerText",
                         color = badgeColor,
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.sp,

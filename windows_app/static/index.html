@@ -43,6 +43,34 @@
         <div id="auth-success" class="alert-success hidden"></div>
         <button id="auth-submit" class="btn btn-primary btn-lg btn-block" type="submit">Sign In</button>
       </form>
+
+      <div class="apk-auth-box">
+        <div>
+          <strong>Android SIM Caller App</strong>
+          <div class="muted small">Install v1.0.2 on your Android phone to dial &amp; answer call-backs</div>
+        </div>
+        <a href="/api/download/apk" class="btn btn-outline btn-sm" download="AutoKal-Caller-v1.0.2.apk">📱 Download APK</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- Live Incoming Call-Back Alert Banner -->
+  <div id="incoming-banner" class="incoming-banner hidden">
+    <div class="incoming-left">
+      <div class="incoming-pulse">📞</div>
+      <div>
+        <div class="incoming-tags">
+          <span id="incoming-badge" class="badge badge-valid">INCOMING CALL BACK</span>
+          <span id="incoming-prev-status" class="badge st-pending hidden"></span>
+        </div>
+        <div id="incoming-name" class="incoming-name">Incoming Caller</div>
+        <div id="incoming-meta" class="incoming-meta">01XXXXXXXXX</div>
+      </div>
+    </div>
+    <div class="incoming-actions">
+      <button id="btn-incoming-answer" class="btn btn-call btn-sm" style="grid-column:auto;padding:8px 16px" type="button">📞 Answer</button>
+      <button id="btn-incoming-speaker" class="btn btn-outline btn-sm" type="button" title="Answer directly on phone speaker">🔊 Answer Speaker</button>
+      <button id="btn-incoming-decline" class="btn btn-danger btn-sm" type="button">✖ Decline</button>
     </div>
   </div>
 
@@ -79,6 +107,9 @@
 
       <!-- Auto-Call, Manual Call & Profile Controls -->
       <div class="topbar-right">
+        <a href="/api/download/apk" class="btn btn-sm btn-ghost" download="AutoKal-Caller-v1.0.2.apk" title="Download AutoKal Caller Android APK (v1.0.2)">
+          📱 APK
+        </a>
         <button id="btn-manual-call" class="btn btn-sm btn-primary" type="button" title="Dial any custom phone number">
           ⌨ Manual Call
         </button>
@@ -409,8 +440,11 @@
         </div>
         <div class="analytics-grid">
           <div class="panel">
-            <h3>Connected Android Caller Phones</h3>
-            <p class="muted small">Install <strong>AutoKal Android App</strong> on your SIM phone and sign in with the exact same email &amp; password. Enable <em>Default Phone App</em> inside Android for guaranteed End Call, Mute, Speaker &amp; Dual-SIM control.</p>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px">
+              <h3 style="margin:0">Connected Android Caller Phones</h3>
+              <a href="/api/download/apk" class="btn btn-primary btn-xs" download="AutoKal-Caller-v1.0.2.apk">📱 Download Android APK (v1.0.2)</a>
+            </div>
+            <p class="muted small">Download &amp; install <strong>AutoKal Caller v1.0.2 APK</strong> on your SIM phone, sign in with the same email &amp; password, and enable <em>Default Phone App</em> for outbound calling, incoming <strong>Call-Back Detection</strong>, remote <strong>Answer / Decline</strong>, End Call, Mute, Speaker &amp; Dual-SIM control.</p>
             <div id="devices-list" class="stack-list"></div>
           </div>
           <div class="panel">

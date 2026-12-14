@@ -25,6 +25,15 @@ data class CallCommandDto(
     val status: String,
     val callLogId: Long? = null,
     val createdAt: String = "",
+    val speakerOn: Boolean = false,
+)
+
+data class MatchedLeadDto(
+    val id: Long,
+    val name: String,
+    val meta: String,
+    val callStatus: String,
+    val attempts: Int,
 )
 
 data class CallLogDto(
@@ -238,11 +247,51 @@ class SupabaseClient(private val store: SessionStore) {
         }
     }
 
+    suspend fun lookupLeadByPhone(normalizedNumber: String): MatchedLeadDto? = withContext(Dispatchers.IO) {
+        val clean = normalizedNumber.trim()
+        if (clean.isBlank()) return@withContext null
+        try {
+            val encoded = java.net.URLEncoder.encode(clean, "UTF-8")
+            val (code, text) = executeAuthed { token ->
+                Request.Builder()
+                    .url("${store.supabaseUrl}/rest/v1/leads?number=eq.$encoded&select=id,name,coaching_center,school,grade,group_name,call_status,attempts&order=attempts.desc,id.desc&limit=1")
+                    .addHeader("apikey", store.supabaseKey)
+                    .addHeader("Authorization", "Bearer $token")
+                    .get()
+                    .build()
+            }
+            if (code in 200..299) {
+                val arr = JSONArray(text)
+                if (arr.length() > 0) {
+                    val o = arr.getJSONObject(0)
+                    val meta = listOf(
+                        o.optString("coaching_center", ""),
+                        o.optString("school", ""),
+                        o.optString("grade", ""),
+                        o.optString("group_name", ""),
+                    ).filter { it.isNotBlank() }.joinToString(" • ")
+                    return@withContext MatchedLeadDto(
+                        id = o.getLong("id"),
+                        name = o.optString("name", "").ifBlank { clean },
+                        meta = meta,
+                        callStatus = o.optString("call_status", "Pending"),
+                        attempts = o.optInt("attempts", 0),
+                    )
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     suspend fun createLocalCallLog(
         phoneNumber: String,
         leadName: String,
         simSlot: Int,
         state: String,
+        leadId: Long? = null,
+        direction: String = "outbound",
     ): Long? = withContext(Dispatchers.IO) {
         val uid = store.userId ?: return@withContext null
         try {
@@ -253,6 +302,8 @@ class SupabaseClient(private val store: SessionStore) {
                 .put("lead_name", leadName)
                 .put("sim_slot", simSlot)
                 .put("state", state)
+                .put("direction", direction)
+            if (leadId != null) payload.put("lead_id", leadId)
             val (code, text) = executeAuthed { token ->
                 Request.Builder()
                     .url("${store.supabaseUrl}/rest/v1/call_logs")
@@ -434,6 +485,7 @@ class SupabaseClient(private val store: SessionStore) {
         val logIdFromPayload = if (payloadObj != null && !payloadObj.isNull("call_log_id")) {
             payloadObj.optLong("call_log_id").takeIf { it > 0L }
         } else null
+        val speakerOn = payloadObj?.optBoolean("speaker", false) == true
         return CallCommandDto(
             id = o.getLong("id"),
             command = o.optString("command", ""),
@@ -445,6 +497,7 @@ class SupabaseClient(private val store: SessionStore) {
             status = o.optString("status", "pending"),
             callLogId = logIdFromPayload,
             createdAt = o.optString("created_at", ""),
+            speakerOn = speakerOn,
         )
     }
 

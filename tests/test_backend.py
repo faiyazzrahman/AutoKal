@@ -70,6 +70,11 @@ def test_fastapi_routes_and_auth_guards():
     body = r_health.json()
     assert body["status"] == "ok"
     assert body["demo_csv_available"] is True
+    assert body["apk_download_url"] == "/api/download/apk"
+
+    r_apk = client.get("/api/download/apk", follow_redirects=False)
+    assert r_apk.status_code == 302
+    assert "AutoKal-Caller-v1.0.2.apk" in r_apk.headers["location"]
 
     r_index = client.get("/")
     assert r_index.status_code == 200

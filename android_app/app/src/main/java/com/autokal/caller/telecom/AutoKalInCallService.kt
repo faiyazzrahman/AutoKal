@@ -5,6 +5,7 @@ import android.os.Build
 import android.telecom.Call
 import android.telecom.CallAudioState
 import android.telecom.InCallService
+import android.telecom.VideoProfile
 import com.autokal.caller.data.SessionStore
 import com.autokal.caller.data.SupabaseClient
 import com.autokal.caller.ui.InCallActivity
@@ -15,8 +16,8 @@ import kotlinx.coroutines.launch
 import java.time.Instant
 
 /**
- * Full Android InCallService giving AutoKal guaranteed Call, End Call, Mute, Speaker,
- * DTMF, and real-time call state sync across Android 8 (API 26) through Android 16+.
+ * Full Android InCallService giving AutoKal guaranteed Outbound Call, Incoming Call-Back Detection,
+ * Remote Answer/Decline, End Call, Mute, Speaker, DTMF, and live state sync on Android 8–16+.
  */
 class AutoKalInCallService : InCallService() {
 
@@ -26,6 +27,7 @@ class AutoKalInCallService : InCallService() {
     private var activeCall: Call? = null
     private var answeredAtIso: String? = null
     private var answeredAtMs: Long? = null
+    private var pendingSpeakerOnAnswer: Boolean = false
 
     private val callCallback = object : Call.Callback() {
         override fun onStateChanged(call: Call, state: Int) {
@@ -53,44 +55,86 @@ class AutoKalInCallService : InCallService() {
         activeCall = call
         answeredAtIso = null
         answeredAtMs = null
+        pendingSpeakerOnAnswer = false
         call.registerCallback(callCallback)
 
         val currentStateInt = getCallStateCompat(call)
-        val number = runCatching { call.details?.handle?.schemeSpecificPart.orEmpty() }.getOrDefault("")
+        val rawNumber = runCatching { call.details?.handle?.schemeSpecificPart.orEmpty() }.getOrDefault("")
+        val normalizedNumber = SimManager.normalizePhoneBD(rawNumber)
+        val isInbound = isIncomingCallCompat(call, currentStateInt)
+
         val cur = CallStateHolder.call.value
         val curDigits = cur.phoneNumber.filter { it.isDigit() }
-        val numDigits = number.filter { it.isDigit() }
-        val matched = curDigits.isNotBlank() && numDigits.isNotBlank() &&
+        val numDigits = normalizedNumber.filter { it.isDigit() }
+        val matchedOutbound = !isInbound && curDigits.isNotBlank() && numDigits.isNotBlank() &&
             (numDigits.endsWith(curDigits.takeLast(8)) || curDigits.endsWith(numDigits.takeLast(8)))
 
-        if (!matched) {
+        if (isInbound) {
             val displayName = runCatching { call.details?.callerDisplayName.orEmpty() }.getOrDefault("")
             CallStateHolder.setPendingOutboundContext(
                 callLogId = null,
                 leadId = null,
-                leadName = displayName.ifBlank { number },
-                leadMeta = "SIM Call",
-                phoneNumber = number,
+                leadName = displayName.ifBlank { normalizedNumber.ifBlank { "Incoming Call" } },
+                leadMeta = "Incoming Call…",
+                phoneNumber = normalizedNumber.ifBlank { rawNumber },
                 simSlot = store.selectedSimSlot,
+                direction = "inbound",
+                isCallbackMatch = false,
+            )
+            CallStateHolder.logEvent("Incoming call from ${normalizedNumber.ifBlank { rawNumber }}")
+
+            if (store.isLoggedIn) {
+                appScope.launch {
+                    val matchedLead = supabase.lookupLeadByPhone(normalizedNumber)
+                    val resolvedName = matchedLead?.name ?: displayName.ifBlank { normalizedNumber }
+                    val resolvedMeta = if (matchedLead != null) {
+                        val extra = if (matchedLead.attempts > 0) "Call Back • ${matchedLead.callStatus}" else matchedLead.callStatus
+                        listOf(matchedLead.meta, extra).filter { it.isNotBlank() }.joinToString(" • ")
+                    } else {
+                        "Incoming SIM Call"
+                    }
+                    CallStateHolder.attachCallContext(
+                        leadId = matchedLead?.id,
+                        leadName = resolvedName,
+                        leadMeta = resolvedMeta,
+                        isCallbackMatch = matchedLead != null,
+                    )
+                    val latestState = mapTelecomState(getCallStateCompat(call))
+                    val logId = supabase.createLocalCallLog(
+                        phoneNumber = normalizedNumber.ifBlank { rawNumber },
+                        leadName = resolvedName,
+                        simSlot = store.selectedSimSlot,
+                        state = latestState,
+                        leadId = matchedLead?.id,
+                        direction = "inbound",
+                    )
+                    if (logId != null) {
+                        CallStateHolder.attachCallContext(callLogId = logId)
+                    }
+                }
+            }
+        } else if (!matchedOutbound) {
+            val displayName = runCatching { call.details?.callerDisplayName.orEmpty() }.getOrDefault("")
+            CallStateHolder.setPendingOutboundContext(
+                callLogId = null,
+                leadId = null,
+                leadName = displayName.ifBlank { normalizedNumber },
+                leadMeta = "SIM Call",
+                phoneNumber = normalizedNumber.ifBlank { rawNumber },
+                simSlot = store.selectedSimSlot,
+                direction = "outbound",
             )
             if (store.isLoggedIn) {
                 appScope.launch {
                     val logId = supabase.createLocalCallLog(
-                        phoneNumber = number,
+                        phoneNumber = normalizedNumber.ifBlank { rawNumber },
                         leadName = displayName,
                         simSlot = store.selectedSimSlot,
                         state = mapTelecomState(currentStateInt),
+                        direction = "outbound",
                     )
                     if (logId != null) {
-                        val latest = CallStateHolder.call.value
-                        CallStateHolder.setPendingOutboundContext(
-                            callLogId = logId,
-                            leadId = latest.leadId,
-                            leadName = latest.leadName,
-                            leadMeta = latest.leadMeta,
-                            phoneNumber = latest.phoneNumber,
-                            simSlot = latest.simSlot,
-                        )
+                        CallStateHolder.attachCallContext(callLogId = logId)
                     }
                 }
             }
@@ -98,7 +142,6 @@ class AutoKalInCallService : InCallService() {
 
         handleState(call, currentStateInt)
 
-        // Open native AutoKal In-Call UI
         runCatching {
             val intent = Intent(this, InCallActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -113,6 +156,7 @@ class AutoKalInCallService : InCallService() {
         if (activeCall === call) {
             activeCall = null
         }
+        pendingSpeakerOnAnswer = false
         val stateSnapshot = CallStateHolder.call.value
         val endIso = Instant.now().toString()
         val dur = answeredAtMs?.let { ((System.currentTimeMillis() - it) / 1000L).toInt().coerceAtLeast(0) } ?: 0
@@ -122,7 +166,6 @@ class AutoKalInCallService : InCallService() {
         val logId = stateSnapshot.callLogId
         val devId = store.deviceId
         if (store.isLoggedIn) {
-            // Use process-level appScope so sync finishes even if InCallService unbinds immediately
             appScope.launch {
                 if (logId != null) {
                     supabase.updateCallLogState(
@@ -157,6 +200,10 @@ class AutoKalInCallService : InCallService() {
         if (mapped == "active" && answeredAtMs == null) {
             answeredAtMs = System.currentTimeMillis()
             answeredAtIso = Instant.now().toString()
+            if (pendingSpeakerOnAnswer) {
+                pendingSpeakerOnAnswer = false
+                setSpeakerEnabled(true)
+            }
         }
         CallStateHolder.updateCallState(mapped, numberFallback = number)
         CallStateHolder.logEvent("Call state → ${mapped.uppercase()}")
@@ -184,10 +231,15 @@ class AutoKalInCallService : InCallService() {
         }
     }
 
-    /**
-     * API-safe Call state getter: Call.Details.getState() was introduced in API 31 (Android 12).
-     * On Android 8–11 (API 26–30), Call.getState() must be used to avoid NoSuchMethodError.
-     */
+    private fun isIncomingCallCompat(call: Call, state: Int): Boolean {
+        if (state == Call.STATE_RINGING) return true
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { call.details.callDirection == Call.Details.DIRECTION_INCOMING }.getOrDefault(false)
+        } else {
+            false
+        }
+    }
+
     private fun getCallStateCompat(call: Call): Int {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             call.details.state
@@ -221,10 +273,20 @@ class AutoKalInCallService : InCallService() {
             }.getOrDefault(false)
         }
 
-        fun answerIncomingCall(): Boolean {
+        fun answerIncomingCall(enableSpeaker: Boolean = false): Boolean {
+            val svc = instance ?: return false
+            val call = svc.activeCall ?: return false
+            return runCatching {
+                svc.pendingSpeakerOnAnswer = enableSpeaker
+                call.answer(VideoProfile.STATE_AUDIO_ONLY)
+                true
+            }.getOrDefault(false)
+        }
+
+        fun rejectIncomingCall(): Boolean {
             val call = instance?.activeCall ?: return false
             return runCatching {
-                call.answer(0)
+                call.reject(false, null)
                 true
             }.getOrDefault(false)
         }

@@ -18,6 +18,8 @@
     selectedDeviceId: localStorage.getItem("autokal_device") || "",
     team: [],
     activeCall: null,
+    incomingLead: null,
+    ringInterval: null,
     lastCallState: null,
     endingRequestedAt: 0,
     callTimerInterval: null,
@@ -249,7 +251,7 @@
         $("ws-indicator").className = "status-pill online";
         $("ws-label").textContent = "Live Sync";
         renderDevices(msg.devices || []);
-        handleLiveCallSync(msg.latest_call || null);
+        handleLiveCallSync(msg.latest_call || null, msg.incoming_lead || null);
       } catch (_) {
         $("ws-indicator").className = "status-pill offline";
         $("ws-label").textContent = "Reconnecting…";
@@ -292,7 +294,7 @@
         const msg = JSON.parse(ev.data);
         if (msg.type === "sync") {
           renderDevices(msg.devices || []);
-          handleLiveCallSync(msg.latest_call || null);
+          handleLiveCallSync(msg.latest_call || null, msg.incoming_lead || null);
         }
       } catch (_) {}
     };
@@ -397,11 +399,80 @@
 
   // ── Live Call HUD & Auto-Dialer ─────────────────────────────────────────────
 
-  function handleLiveCallSync(callLog) {
+  function playRingChimeOnce() {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(660, ctx.currentTime);
+      osc.frequency.setValueAtTime(880, ctx.currentTime + 0.16);
+      gain.gain.setValueAtTime(0.08, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.45);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.45);
+      setTimeout(() => ctx.close(), 600);
+    } catch (_) {}
+  }
+
+  function startIncomingRing() {
+    if (state.ringInterval) return;
+    playRingChimeOnce();
+    state.ringInterval = setInterval(playRingChimeOnce, 2200);
+  }
+
+  function stopIncomingRing() {
+    if (state.ringInterval) {
+      clearInterval(state.ringInterval);
+      state.ringInterval = null;
+    }
+  }
+
+  function renderIncomingBanner(callLog, incomingLead) {
+    const banner = $("incoming-banner");
+    if (!banner) return;
+    const isIncomingRinging = callLog && callLog.direction === "inbound" && callLog.state === "ringing";
+    if (!isIncomingRinging) {
+      banner.classList.add("hidden");
+      stopIncomingRing();
+      return;
+    }
+    banner.classList.remove("hidden");
+    startIncomingRing();
+
+    const isCallback = Boolean(incomingLead);
+    $("incoming-badge").textContent = isCallback ? "INCOMING CALL BACK" : "INCOMING CALL";
+    $("incoming-name").textContent = incomingLead?.name || callLog.lead_name || callLog.phone_number || "Incoming Caller";
+    const metaParts = [
+      callLog.phone_number,
+      incomingLead?.school,
+      incomingLead?.grade,
+      incomingLead?.comment ? `Note: ${incomingLead.comment}` : "",
+    ].filter(Boolean);
+    $("incoming-meta").textContent = metaParts.join(" • ");
+
+    const prevBadge = $("incoming-prev-status");
+    if (incomingLead?.call_status) {
+      prevBadge.textContent = `${incomingLead.call_status} (${incomingLead.attempts || 0} att.)`;
+      prevBadge.className = `badge ${statusClass(incomingLead.call_status)}`;
+      prevBadge.classList.remove("hidden");
+    } else {
+      prevBadge.classList.add("hidden");
+    }
+  }
+
+  function handleLiveCallSync(callLog, incomingLead = null) {
     const prevState = state.lastCallState;
     const isLive = callLog && ["initiating", "dialing", "ringing", "active"].includes(callLog.state);
     state.activeCall = isLive ? callLog : null;
+    state.incomingLead = isLive ? incomingLead : null;
     state.lastCallState = callLog ? callLog.state : null;
+
+    renderIncomingBanner(callLog, incomingLead);
 
     const hud = $("call-hud");
     const badge = $("hud-state-badge");
@@ -409,9 +480,13 @@
     if (isLive) {
       cancelAutoDialCountdown();
       hud.className = `call-hud ${callLog.state === "active" ? "state-active" : "state-dialing"}`;
-      badge.textContent = callLog.state.toUpperCase();
-      $("hud-name").textContent = callLog.lead_name || "Active Call";
+      const dirPrefix = callLog.direction === "inbound" ? (incomingLead ? "CALL BACK • " : "INCOMING • ") : "";
+      badge.textContent = dirPrefix + callLog.state.toUpperCase();
+      $("hud-name").textContent = incomingLead?.name || callLog.lead_name || "Active Call";
       $("hud-number").textContent = callLog.phone_number || "";
+      if (incomingLead) {
+        $("hud-meta").textContent = [incomingLead.coaching_center, incomingLead.school, incomingLead.grade].filter(Boolean).join(" • ") || "Matched Lead Call-Back";
+      }
       $("btn-call-now").classList.add("hidden");
       $("btn-end-call").classList.remove("hidden");
       $("btn-end-call").textContent = state.endingRequestedAt ? "✖ Force Reset Call" : "✖ End Call (Esc)";
@@ -523,12 +598,12 @@
     }
   }
 
-  async function sendCallControl(command) {
+  async function sendCallControl(command, extraPayload = {}) {
     if (!state.selectedDeviceId) {
       toast("No Android phone paired.", "warn");
       return;
     }
-    const payload = {};
+    const payload = Object.assign({}, extraPayload);
     if (command === "END_CALL") {
       // Second click within 15s (or if phone is offline) force-clears a stuck HUD state
       const now = Date.now();
@@ -545,11 +620,26 @@
         body: JSON.stringify({
           device_id: state.selectedDeviceId,
           command,
-          lead_id: state.selectedLeadId,
+          lead_id: state.incomingLead?.id || state.selectedLeadId,
           payload,
         }),
       });
-      if (command === "END_CALL") {
+      if (command === "ANSWER_CALL") {
+        stopIncomingRing();
+        if ($("incoming-banner")) $("incoming-banner").classList.add("hidden");
+        toast(payload.speaker ? "Answering call-back on speakerphone…" : "Answering incoming call…", "success");
+        if (state.incomingLead?.id) {
+          const exists = state.leads.some((l) => l.id === state.incomingLead.id);
+          if (exists) {
+            switchView("dialer");
+            selectLead(state.incomingLead.id);
+          }
+        }
+      } else if (command === "REJECT_CALL") {
+        stopIncomingRing();
+        if ($("incoming-banner")) $("incoming-banner").classList.add("hidden");
+        toast("Incoming call declined", "info");
+      } else if (command === "END_CALL") {
         if (res.force_cleared) {
           toast("Call state cleared on PC", "info");
           handleLiveCallSync({ ...(state.activeCall || {}), state: "disconnected" });
@@ -1370,6 +1460,9 @@
     $("btn-end-call").onclick = () => sendCallControl("END_CALL");
     $("btn-mute").onclick = () => sendCallControl("TOGGLE_MUTE");
     $("btn-speaker").onclick = () => sendCallControl("TOGGLE_SPEAKER");
+    if ($("btn-incoming-answer")) $("btn-incoming-answer").onclick = () => sendCallControl("ANSWER_CALL", { speaker: false });
+    if ($("btn-incoming-speaker")) $("btn-incoming-speaker").onclick = () => sendCallControl("ANSWER_CALL", { speaker: true });
+    if ($("btn-incoming-decline")) $("btn-incoming-decline").onclick = () => sendCallControl("REJECT_CALL");
 
     // Filters
     let searchDebounce = null;

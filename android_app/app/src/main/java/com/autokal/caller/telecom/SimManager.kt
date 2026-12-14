@@ -173,6 +173,47 @@ object SimManager {
         }
     }
 
+    fun normalizePhoneBD(raw: String): String {
+        val cleaned = raw.replace(Regex("[\\s\\-().]"), "")
+        return when {
+            cleaned.startsWith("+880") && cleaned.length >= 14 -> "0" + cleaned.substring(4)
+            cleaned.startsWith("880") && cleaned.length == 13 -> "0" + cleaned.substring(3)
+            cleaned.startsWith("1") && cleaned.length == 10 && cleaned.all { it.isDigit() } -> "0$cleaned"
+            else -> cleaned
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun answerCall(context: Context, enableSpeaker: Boolean = false): Result<Unit> {
+        if (AutoKalInCallService.answerIncomingCall(enableSpeaker)) {
+            return Result.success(Unit)
+        }
+        val hasAnswer = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ANSWER_PHONE_CALLS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasAnswer) {
+            return Result.failure(SecurityException("ANSWER_PHONE_CALLS permission not granted"))
+        }
+        return try {
+            val tm = context.getSystemService(TelecomManager::class.java)
+            @Suppress("DEPRECATION")
+            tm?.acceptRingingCall()
+            if (enableSpeaker) toggleSpeakerFallback(context, true)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun rejectCall(context: Context): Result<Unit> {
+        if (AutoKalInCallService.rejectIncomingCall()) {
+            return Result.success(Unit)
+        }
+        return endCall(context)
+    }
+
     fun toggleSpeakerFallback(context: Context, enable: Boolean) {
         if (!AutoKalInCallService.setSpeakerEnabled(enable)) {
             runCatching {
