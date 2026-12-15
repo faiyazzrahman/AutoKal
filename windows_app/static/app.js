@@ -17,6 +17,19 @@
     devices: [],
     selectedDeviceId: localStorage.getItem("autokal_device") || "",
     team: [],
+    campaigns: [],
+    queueFilter: "to_call",
+    adminScope: "",
+    queueCounts: {},
+    filtersOpen: false,
+    setupBannerDismissed: false,
+    demoCsvAvailable: false,
+    assignOverview: null,
+    assignSource: "unassigned",
+    assignMode: "even_split",
+    assignMatchCount: 0,
+    reclaimFromUserId: null,
+    lastCreatedInviteText: "",
     activeCall: null,
     incomingLead: null,
     ringInterval: null,
@@ -220,19 +233,60 @@
 
   async function enterApp() {
     try {
-      const me = await api("/api/auth/me");
+      const [me, health] = await Promise.all([
+        api("/api/auth/me"),
+        fetch("/api/health").then((r) => (r.ok ? r.json() : {})).catch(() => ({})),
+      ]);
       state.profile = me.profile;
+      state.demoCsvAvailable = Boolean(health.demo_csv_available);
       $("user-name").textContent = me.profile?.full_name || me.email;
       $("user-role").textContent = me.profile?.role || "caller";
+      if ($("setup-banner-email")) $("setup-banner-email").textContent = me.email || "your email";
+
       const isAdmin = me.profile?.role === "admin";
+      // Role-tailored navigation & clean workspace
+      $("nav-label-dialer").textContent = isAdmin ? "Dialer & Leads" : "My Calls";
+      $("nav-label-analytics").textContent = isAdmin ? "Live Analytics" : "My Progress";
+      $("nav-icon-team").textContent = isAdmin ? "👥" : "📱";
+      $("nav-label-team").textContent = isAdmin ? "Team & Devices" : "Phone Setup";
+      if ($("team-view-title")) {
+        $("team-view-title").textContent = isAdmin ? "Team & Paired Android SIM Devices" : "Android Phone Setup";
+        $("team-view-subtitle").textContent = isAdmin
+          ? "Manage caller accounts, lead assignment roles, and connected Android caller phones."
+          : "Pair your Android SIM phone to make calls and answer call-backs directly from your browser.";
+      }
+
+      $("nav-assign").classList.toggle("hidden", !isAdmin);
+      $("admin-scope-pills").classList.toggle("hidden", !isAdmin);
+      $("caller-progress-wrap").classList.toggle("hidden", isAdmin);
       $("filter-assignee").classList.toggle("hidden", !isAdmin);
+      $("th-assignee").classList.toggle("hidden", !isAdmin);
+      $("edit-assignee-wrap").classList.toggle("hidden", !isAdmin);
+      $("btn-import-csv").classList.toggle("hidden", !isAdmin);
+      $("btn-quick-assign-tab").classList.toggle("hidden", !isAdmin);
+      $("btn-export-csv").classList.toggle("hidden", !isAdmin);
+      $("btn-import-demo").classList.toggle("hidden", !(isAdmin && state.demoCsvAvailable));
       $("btn-bulk-assign").classList.toggle("hidden", !isAdmin);
+      $("btn-bulk-delete").classList.toggle("hidden", !isAdmin);
+      $("csv-assign-wrap").classList.toggle("hidden", !isAdmin);
       if ($("btn-add-member")) $("btn-add-member").classList.toggle("hidden", !isAdmin);
+      if ($("team-members-panel")) $("team-members-panel").classList.toggle("hidden", !isAdmin);
+
+      // Keep extra filters collapsed by default for callers so the workspace is ultra clean
+      state.filtersOpen = isAdmin;
+      $("filters-bar").classList.toggle("hidden", !state.filtersOpen);
+      $("btn-toggle-filters").classList.toggle("active", state.filtersOpen);
+
+      // Default to "To Call" queue so callers immediately see only numbers they need to dial
+      state.queueFilter = "to_call";
+      state.adminScope = "";
+      syncQueuePillsUI();
+      syncAdminScopeUI();
 
       $("auth-screen").classList.add("hidden");
       $("app-shell").classList.remove("hidden");
 
-      await Promise.all([loadTeam(), loadFilters(), loadDevices(), loadLeads()]);
+      await Promise.all([loadTeam(), loadFilters(), loadDevices(), loadQueueCounts(), loadLeads()]);
       connectWebSocket();
     } catch (err) {
       clearSession();
@@ -327,6 +381,12 @@
     state.devices = devices;
     const sel = $("device-select");
     const prev = state.selectedDeviceId || sel.value;
+
+    const hasOnline = devices.some((d) => d.is_online);
+    const setupBanner = $("phone-setup-banner");
+    if (setupBanner) {
+      setupBanner.classList.toggle("hidden", hasOnline || state.setupBannerDismissed);
+    }
 
     if (!devices.length) {
       sel.innerHTML = '<option value="">No Android phone paired</option>';
@@ -782,13 +842,30 @@
         method: "POST",
         body: JSON.stringify(body),
       });
-      closeModals();
       e.target.reset();
       const note = res.confirmation_required
         ? " (confirmation email sent)"
         : " — ready to sign in immediately!";
-      toast(`Added ${res.member.full_name || res.member.email} as ${res.member.role}${note}`, "success");
-      await loadTeamAndDevicesView();
+      const name = res.member.full_name || res.member.email;
+      const appUrl = location.origin;
+      const apkUrl = `${appUrl}/api/download/apk`;
+      state.lastCreatedInviteText = [
+        `AutoKal Calling Account Ready for ${name}:`,
+        `• Website: ${appUrl}`,
+        `• Android Caller APK: ${apkUrl}`,
+        `• Email: ${body.email}`,
+        `• Password: ${body.password}`,
+        `Steps: Sign in on both the browser & Android app with the same email/password, then set AutoKal as Default Phone App.`,
+      ].join("\n");
+      if ($("member-created-box")) {
+        $("member-created-text").textContent = `Added ${name} (${res.member.role})${note}`;
+        $("member-created-box").classList.remove("hidden");
+      }
+      toast(`Added ${name} as ${res.member.role}${note}`, "success");
+      await Promise.all([loadTeam(), loadTeamAndDevicesView()]);
+      if (!$("view-assign").classList.contains("hidden") && $("view-assign").classList.contains("active")) {
+        loadAssignHub();
+      }
     } catch (err) {
       toast(err.message, "error");
     } finally {
@@ -807,17 +884,44 @@
     if (idx >= 0) state.leads[idx] = updated;
   }
 
+  function isAdminUser() {
+    return state.profile?.role === "admin";
+  }
+
+  function getCallerName(uid) {
+    if (!uid) return "Unassigned";
+    const m = state.team.find((t) => t.id === uid);
+    return m ? m.full_name || m.email : uid.slice(0, 8);
+  }
+
+  function syncQueuePillsUI() {
+    document.querySelectorAll("#queue-pills .q-pill").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.queue === state.queueFilter);
+    });
+  }
+
+  function syncAdminScopeUI() {
+    document.querySelectorAll("#admin-scope-pills .scope-pill").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.scope === state.adminScope);
+    });
+  }
+
   function currentFilterQuery() {
     const params = new URLSearchParams();
+    const assigneeVal = isAdminUser()
+      ? ($("filter-assignee").value || state.adminScope)
+      : "";
     const map = {
       search: $("filter-search").value.trim(),
+      campaign_id: $("filter-campaign") ? $("filter-campaign").value : "",
       coaching_center: $("filter-coaching").value,
       school: $("filter-school").value,
       grade: $("filter-grade").value,
       group_name: $("filter-group").value,
       number_status: $("filter-num-status").value,
       call_status: $("filter-call-status").value,
-      assigned_to: $("filter-assignee").value,
+      assigned_to: assigneeVal,
+      queue_filter: state.queueFilter,
     };
     Object.entries(map).forEach(([k, v]) => {
       if (v) params.set(k, v);
@@ -826,9 +930,46 @@
     return params;
   }
 
+  async function loadQueueCounts() {
+    try {
+      const qs = new URLSearchParams();
+      if (isAdminUser()) {
+        const scope = $("filter-assignee").value || state.adminScope;
+        if (scope) qs.set("assigned_to", scope);
+      }
+      const c = await api(`/api/leads/queue-counts?${qs.toString()}`);
+      state.queueCounts = c;
+      $("q-cnt-to-call").textContent = String(c.to_call || 0);
+      $("q-cnt-callbacks").textContent = String(c.callbacks || 0);
+      $("q-cnt-completed").textContent = String(c.completed || 0);
+      $("q-cnt-fix").textContent = String(c.needs_fix || 0);
+      $("q-cnt-all").textContent = String(c.all || 0);
+      $("nav-count-leads").textContent = String(isAdminUser() ? (c.all || 0) : (c.to_call || 0));
+      if ($("nav-count-unassigned")) $("nav-count-unassigned").textContent = String(c.unassigned_total || 0);
+      if ($("scope-cnt-unassigned")) $("scope-cnt-unassigned").textContent = String(c.unassigned_total || 0);
+
+      if (!isAdminUser()) {
+        const total = c.all || 0;
+        const done = c.completed || 0;
+        const pct = total ? Math.round((done / total) * 100) : 0;
+        $("caller-progress-text").textContent = `${done}/${total} done • ${c.my_called_today || 0} today`;
+        $("caller-progress-fill").style.width = `${pct}%`;
+      }
+    } catch (_) {}
+  }
+
   async function loadFilters() {
     try {
       const f = await api("/api/leads/filters");
+      state.campaigns = f.campaigns || [];
+      if ($("filter-campaign")) {
+        const sel = $("filter-campaign");
+        const cur = sel.value;
+        sel.innerHTML =
+          '<option value="">All Sheets / Batches</option>' +
+          state.campaigns.map((c) => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join("");
+        sel.value = cur;
+      }
       fillSelect($("filter-coaching"), f.coaching_centers, "All Coaching Centers");
       fillSelect($("filter-school"), f.schools, "All Schools");
       fillSelect($("filter-grade"), f.grades, "All Grades");
@@ -852,7 +993,6 @@
       const res = await api(`/api/leads?${params.toString()}`);
       state.leads = res.leads || [];
       state.totalLeads = res.total || 0;
-      $("nav-count-leads").textContent = String(state.totalLeads);
       renderLeadsTable();
       updateBulkBar();
 
@@ -874,8 +1014,20 @@
 
   function renderLeadsTable() {
     const tbody = $("leads-tbody");
+    const isAdmin = isAdminUser();
+    const colSpan = isAdmin ? 10 : 9;
     if (!state.leads.length) {
-      tbody.innerHTML = `<tr><td colspan="9" class="empty-cell">No leads match your filters. Click <strong>★ Demo CSV</strong> or <strong>⬆ Import CSV</strong> to load leads.</td></tr>`;
+      let emptyMsg;
+      if (!isAdmin && state.queueFilter === "to_call" && (state.queueCounts.all || 0) === 0) {
+        emptyMsg = "No calls assigned to you yet. Ask your Team Admin to assign leads from <strong>Assign Calls</strong> — they will appear here immediately.";
+      } else if (!isAdmin && state.queueFilter === "to_call") {
+        emptyMsg = "All caught up! You have finished calling every valid number in your queue. Switch to <strong>Done</strong> or <strong>All</strong> to review.";
+      } else if (isAdmin) {
+        emptyMsg = "No leads match this view. Click <strong>⬆ Import Sheet</strong>, switch queue tabs, or reset filters.";
+      } else {
+        emptyMsg = "No leads match your current filter.";
+      }
+      tbody.innerHTML = `<tr><td colspan="${colSpan}" class="empty-cell">${emptyMsg}</td></tr>`;
     } else {
       tbody.innerHTML = state.leads
         .map((lead) => {
@@ -885,6 +1037,9 @@
           const sub = [lead.school, lead.grade, lead.group_name, lead.contact_type].filter(Boolean).join(" • ");
           const dupPill = lead.duplicate_number ? '<span class="badge badge-dup">DUP</span>' : "";
           const canCall = lead.number_status === "Valid" && lead.number;
+          const assigneeCell = isAdmin
+            ? `<td><span class="assignee-chip ${lead.assigned_to ? "" : "unassigned"}">${escapeHtml(getCallerName(lead.assigned_to))}</span></td>`
+            : "";
           return `
             <tr data-id="${lead.id}" class="${isSel ? "selected" : ""} ${isCalling ? "calling-row" : ""}">
               <td class="col-check" onclick="event.stopPropagation()">
@@ -896,13 +1051,14 @@
                 <div class="lead-sub">${escapeHtml(sub)}</div>
               </td>
               <td class="phone-cell">${escapeHtml(lead.number || lead.number_raw || "—")}</td>
+              ${assigneeCell}
               <td>${numStatusBadge(lead.number_status)}${dupPill}</td>
               <td><span class="badge ${statusClass(lead.call_status)}">${escapeHtml(lead.call_status)}</span></td>
               <td class="col-num">${lead.attempts || 0}</td>
               <td><div class="comment-preview" title="${escapeHtml(lead.comment)}">${escapeHtml(lead.comment || "—")}</div></td>
               <td class="col-actions" onclick="event.stopPropagation()">
                 <button class="btn btn-xs ${canCall ? "btn-primary" : "btn-ghost"}" data-quick-call="${lead.id}" ${canCall ? "" : "disabled"} title="Call via Android SIM">📞</button>
-                <button class="btn btn-xs btn-ghost" data-quick-del="${lead.id}" title="Delete lead">🗑</button>
+                ${isAdmin ? `<button class="btn btn-xs btn-ghost" data-quick-del="${lead.id}" title="Delete lead">🗑</button>` : ""}
               </td>
             </tr>
           `;
@@ -944,6 +1100,9 @@
     $("edit-group").value = lead.group_name || "";
     $("edit-comment").value = lead.comment || "";
     $("lead-attempts").textContent = String(lead.attempts || 0);
+    if (isAdminUser() && $("edit-assignee")) {
+      $("edit-assignee").value = lead.assigned_to || "";
+    }
 
     if (lead.next_followup_at) {
       const dt = new Date(lead.next_followup_at);
@@ -988,6 +1147,9 @@
       call_status: state.activeDisposition,
       next_followup_at: followupVal ? new Date(followupVal).toISOString() : "",
     };
+    if (isAdminUser() && $("edit-assignee")) {
+      payload.assigned_to = $("edit-assignee").value || null;
+    }
     try {
       const res = await api(`/api/leads/${lead.id}`, {
         method: "PATCH",
@@ -997,6 +1159,7 @@
       renderLeadsTable();
       populateInspector(res.lead);
       updateHudForLead(res.lead);
+      loadQueueCounts();
       toast("Lead updated", "success");
 
       if (advanceNext) {
@@ -1025,7 +1188,7 @@
       await api(`/api/leads/${leadId}`, { method: "DELETE" });
       state.checkedIds.delete(leadId);
       toast("Lead deleted", "info");
-      await loadLeads();
+      await Promise.all([loadQueueCounts(), loadLeads()]);
     } catch (err) {
       toast(err.message, "error");
     }
@@ -1062,7 +1225,7 @@
   function updateBulkBar() {
     const count = state.checkedIds.size;
     $("bulk-count").textContent = String(count);
-    $("bulk-bar").classList.toggle("hidden", count === 0);
+    $("bulk-bar").classList.toggle("hidden", count === 0 || !isAdminUser());
   }
 
   // ── CSV Import / Export & Add Lead ──────────────────────────────────────────
@@ -1076,7 +1239,7 @@
       closeModals();
       e.target.reset();
       toast(`Added lead "${res.lead.name}"`, "success");
-      await Promise.all([loadFilters(), loadLeads()]);
+      await Promise.all([loadFilters(), loadQueueCounts(), loadLeads()]);
       selectLead(res.lead.id);
     } catch (err) {
       toast(err.message, "error");
@@ -1091,21 +1254,37 @@
     fd.append("file", file);
     const camp = $("csv-campaign-name").value.trim();
     const onlyCore = $("csv-only-core") ? $("csv-only-core").checked : true;
+    const assignMode = isAdminUser() && $("csv-assign-mode") ? $("csv-assign-mode").value : "unassigned";
+    const assignTo = assignMode === "single" && $("csv-assign-caller") ? $("csv-assign-caller").value : "";
     $("btn-submit-csv").disabled = true;
     try {
       const qs = new URLSearchParams();
       if (camp) qs.set("campaign_name", camp);
       qs.set("only_core_fields", onlyCore ? "true" : "false");
+      if (isAdminUser()) {
+        qs.set("assign_mode", assignMode);
+        if (assignMode === "single" && assignTo) qs.set("assign_to", assignTo);
+      }
       const res = await api(`/api/leads/import-csv?${qs.toString()}`, { method: "POST", body: fd });
       closeModals();
       e.target.reset();
       if ($("csv-only-core")) $("csv-only-core").checked = true;
+      if ($("csv-assign-caller-wrap")) $("csv-assign-caller-wrap").classList.add("hidden");
       const sheetInfo = res.sheet_count > 1 ? ` across ${res.sheet_count} sheets` : "";
+      const assignNote =
+        assignMode === "even_split"
+          ? " • Split evenly across callers!"
+          : assignMode === "single" && assignTo
+          ? ` • Assigned to ${getCallerName(assignTo)}`
+          : isAdminUser()
+          ? " • Ready in Assign Calls!"
+          : "";
       toast(
-        `Imported ${res.imported} leads${sheetInfo} (${res.valid} valid, ${res.manual_input_needed} manual, ${res.duplicates} dupes)`,
+        `Imported ${res.imported} leads${sheetInfo} (${res.valid} valid, ${res.manual_input_needed} manual)${assignNote}`,
         "success"
       );
-      await Promise.all([loadFilters(), loadLeads()]);
+      await Promise.all([loadFilters(), loadQueueCounts(), loadLeads()]);
+      if ($("view-assign").classList.contains("active")) loadAssignHub();
     } catch (err) {
       toast(err.message, "error");
     } finally {
@@ -1158,7 +1337,7 @@
       state.checkedIds.clear();
       $("check-all").checked = false;
       toast(`Deleted ${ids.length} leads`, "info");
-      await loadLeads();
+      await Promise.all([loadQueueCounts(), loadLeads()]);
     } catch (err) {
       toast(err.message, "error");
     }
@@ -1201,7 +1380,7 @@
       state.checkedIds.clear();
       $("check-all").checked = false;
       toast(`Assigned ${res.updated} leads`, "success");
-      await loadLeads();
+      await Promise.all([loadQueueCounts(), loadLeads()]);
     } catch (err) {
       toast(err.message, "error");
     }
@@ -1214,12 +1393,330 @@
       const assigneeSel = $("filter-assignee");
       const current = assigneeSel.value;
       assigneeSel.innerHTML =
-        '<option value="">All Callers</option><option value="unassigned">Unassigned</option>' +
+        '<option value="">All Callers</option><option value="mine">Assigned to Me</option><option value="unassigned">Unassigned Pool</option>' +
         state.team
           .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.full_name || m.email)}</option>`)
           .join("");
       assigneeSel.value = current;
+
+      if ($("edit-assignee")) {
+        const curEdit = $("edit-assignee").value;
+        $("edit-assignee").innerHTML =
+          '<option value="">Unassigned Pool</option>' +
+          state.team
+            .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.full_name || m.email)} (${m.role})</option>`)
+            .join("");
+        $("edit-assignee").value = curEdit;
+      }
+
+      if ($("csv-assign-caller")) {
+        $("csv-assign-caller").innerHTML = state.team
+          .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.full_name || m.email)} (${m.role})</option>`)
+          .join("");
+      }
     } catch (_) {}
+  }
+
+  // ── Smart Call Assignment Hub (Admin) ───────────────────────────────────────
+
+  function getAssignHubFilterPayload() {
+    const campVal = $("assign-filter-campaign").value;
+    return {
+      scope: state.assignSource,
+      source_caller_id: state.assignSource === "caller" ? ($("assign-from-caller").value || null) : null,
+      campaign_id: campVal ? Number(campVal) : null,
+      school: $("assign-filter-school").value || "",
+      grade: $("assign-filter-grade").value || "",
+      coaching_center: $("assign-filter-coaching").value || "",
+      valid_only: $("assign-valid-only").checked,
+      pending_only: $("assign-pending-only").checked,
+    };
+  }
+
+  async function refreshAssignPreview() {
+    if (!isAdminUser()) return;
+    try {
+      const res = await api("/api/assignments/preview", {
+        method: "POST",
+        body: JSON.stringify(getAssignHubFilterPayload()),
+      });
+      state.assignMatchCount = res.matching_count || 0;
+      $("assign-match-count").textContent = String(state.assignMatchCount);
+      updateEvenSplitPreview();
+      updateQuotaSummary();
+    } catch (_) {}
+  }
+
+  function updateEvenSplitPreview() {
+    const checks = Array.from(document.querySelectorAll(".hub-even-check:checked"));
+    const maxVal = Number($("assign-even-max").value || 0);
+    const pool = maxVal > 0 ? Math.min(state.assignMatchCount, maxVal) : state.assignMatchCount;
+    const el = $("assign-even-preview");
+    if (!checks.length || !pool) {
+      el.textContent = checks.length ? "0 leads to split" : "Select callers below";
+      return;
+    }
+    const base = Math.floor(pool / checks.length);
+    const rem = pool % checks.length;
+    el.textContent = rem ? `~${base}–${base + 1} each (${pool} total)` : `${base} each (${pool} total)`;
+  }
+
+  function updateQuotaSummary() {
+    const inputs = Array.from(document.querySelectorAll(".hub-quota-input"));
+    const sum = inputs.reduce((acc, el) => acc + Math.max(0, Number(el.value || 0)), 0);
+    const left = state.assignMatchCount - sum;
+    const summaryEl = $("assign-quota-summary");
+    if (!summaryEl) return;
+    if (left < 0) {
+      summaryEl.innerHTML = `<strong style="color:var(--amber)">${sum} requested</strong> (only ${state.assignMatchCount} available — first ${state.assignMatchCount} will be assigned)`;
+    } else {
+      summaryEl.innerHTML = `<strong>${sum}</strong> of ${state.assignMatchCount} allocated (${left} left in pool)`;
+    }
+  }
+
+  async function loadAssignHub() {
+    if (!isAdminUser()) return;
+    try {
+      const data = await api("/api/assignments/overview");
+      state.assignOverview = data;
+      const s = data.summary || {};
+      const callers = data.callers || [];
+      const onlinePhones = callers.filter((c) => c.device_online).length;
+
+      if ($("nav-count-unassigned")) $("nav-count-unassigned").textContent = String(s.unassigned_total || 0);
+      if ($("scope-cnt-unassigned")) $("scope-cnt-unassigned").textContent = String(s.unassigned_total || 0);
+
+      $("assign-kpi-grid").innerHTML = [
+        { label: "Unassigned Ready", val: s.unassigned_to_call || 0, sub: `${s.unassigned_total || 0} total unassigned` },
+        { label: "Assigned Leads", val: s.assigned_total || 0, sub: `of ${s.total_leads || 0} total leads` },
+        { label: "Team To-Call Queue", val: s.total_to_call || 0, sub: "valid pending / retry numbers" },
+        { label: "Team Callers", val: callers.length, sub: `${onlinePhones} phone${onlinePhones === 1 ? "" : "s"} online now` },
+      ]
+        .map(
+          (k) => `
+            <div class="kpi-card">
+              <div class="kpi-label">${k.label}</div>
+              <div class="kpi-val">${k.val}</div>
+              <div class="kpi-sub">${k.sub}</div>
+            </div>
+          `
+        )
+        .join("");
+
+      // Populate filters while preserving selection
+      const campSel = $("assign-filter-campaign");
+      const curCamp = campSel.value;
+      campSel.innerHTML =
+        '<option value="">All Sheets / Campaigns</option>' +
+        (data.campaigns || [])
+          .map(
+            (c) =>
+              `<option value="${c.id}">${escapeHtml(c.name)} (${c.unassigned_to_call} unassigned / ${c.total} total)</option>`
+          )
+          .join("");
+      campSel.value = curCamp;
+
+      fillSelect($("assign-filter-school"), data.filters?.schools || [], "All Schools");
+      fillSelect($("assign-filter-grade"), data.filters?.grades || [], "All Grades");
+      fillSelect($("assign-filter-coaching"), data.filters?.coaching_centers || [], "All Coaching Centers");
+
+      const fromSel = $("assign-from-caller");
+      const curFrom = fromSel.value;
+      fromSel.innerHTML = callers
+        .map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.full_name)} (${c.to_call} to call)</option>`)
+        .join("");
+      if (curFrom) fromSel.value = curFrom;
+
+      const singleSel = $("assign-hub-single-caller");
+      const curSingle = singleSel.value;
+      singleSel.innerHTML =
+        callers
+          .map(
+            (c) =>
+              `<option value="${escapeHtml(c.id)}">${escapeHtml(c.full_name)} (${c.role}) — ${c.to_call} to call</option>`
+          )
+          .join("") + '<option value="__UNASSIGN__">↩ Return to Unassigned Pool</option>';
+      if (curSingle) singleSel.value = curSingle;
+
+      // Render Even Split caller checkboxes (pre-select active callers, or all if none have role=caller)
+      const hasCallerRole = callers.some((c) => c.role === "caller" && c.is_active);
+      $("assign-even-callers").innerHTML = callers
+        .map((c) => {
+          const checked = hasCallerRole ? (c.role === "caller" && c.is_active) : c.is_active;
+          return `
+            <label class="caller-pick-row ${checked ? "selected" : ""}">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0">
+                <span class="dot ${c.device_online ? "online" : "offline"}"></span>
+                <div>
+                  <strong>${escapeHtml(c.full_name)}</strong>
+                  <span class="role-chip" style="margin-left:4px">${escapeHtml(c.role)}</span>
+                  <div class="muted small">${c.to_call} pending • ${c.assigned_total} total</div>
+                </div>
+              </div>
+              <input type="checkbox" class="hub-even-check" value="${escapeHtml(c.id)}" ${checked ? "checked" : ""} style="width:auto" />
+            </label>
+          `;
+        })
+        .join("");
+
+      // Render Custom Quotas list
+      $("assign-quota-list").innerHTML = callers
+        .map(
+          (c) => `
+            <div class="caller-pick-row" style="cursor:default">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0">
+                <span class="dot ${c.device_online ? "online" : "offline"}"></span>
+                <div>
+                  <strong>${escapeHtml(c.full_name)}</strong>
+                  <div class="muted small">Now: ${c.to_call} pending</div>
+                </div>
+              </div>
+              <div class="quota-controls">
+                <button type="button" class="btn btn-ghost btn-xs" data-qadd="${escapeHtml(c.id)}" data-amt="10">+10</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-qadd="${escapeHtml(c.id)}" data-amt="25">+25</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-qadd="${escapeHtml(c.id)}" data-amt="50">+50</button>
+                <input type="number" min="0" class="quota-input hub-quota-input" data-qid="${escapeHtml(c.id)}" value="0" />
+              </div>
+            </div>
+          `
+        )
+        .join("");
+
+      // Render Live Caller Workload Cards
+      $("assign-workload-list").innerHTML = callers.length
+        ? callers
+            .map((c) => {
+              const pct = c.assigned_total ? Math.round((c.completed / c.assigned_total) * 100) : 0;
+              return `
+                <div class="workload-card">
+                  <div class="workload-top">
+                    <div style="display:flex;align-items:center;gap:8px;min-width:0">
+                      <span class="dot ${c.device_online ? "online" : "offline"}"></span>
+                      <div>
+                        <strong>${escapeHtml(c.full_name)}</strong>
+                        <span class="role-chip" style="margin-left:4px">${escapeHtml(c.role)}</span>
+                        <div class="muted small">${c.device_online ? `📱 ${escapeHtml(c.device_name || "Phone")} Online` : "Phone offline"} • ${escapeHtml(c.email)}</div>
+                      </div>
+                    </div>
+                    <span class="small muted">${pct}% done</span>
+                  </div>
+                  <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+                  <div class="workload-stats">
+                    <div class="w-stat"><div class="w-stat-val accent">${c.to_call}</div><div class="w-stat-lbl">To Call</div></div>
+                    <div class="w-stat"><div class="w-stat-val">${c.assigned_total}</div><div class="w-stat-lbl">Assigned</div></div>
+                    <div class="w-stat"><div class="w-stat-val">${c.called}</div><div class="w-stat-lbl">Called</div></div>
+                    <div class="w-stat"><div class="w-stat-val green">${c.interested}</div><div class="w-stat-lbl">Interested</div></div>
+                  </div>
+                  <div class="workload-actions">
+                    <button class="btn btn-outline btn-xs" data-wl-view="${escapeHtml(c.id)}" type="button">👁 View Queue</button>
+                    <button class="btn btn-outline btn-xs" data-wl-transfer="${escapeHtml(c.id)}" ${c.assigned_total ? "" : "disabled"} type="button">⇄ Transfer Pending</button>
+                    <button class="btn btn-ghost btn-xs" data-wl-unassign="${escapeHtml(c.id)}" ${c.to_call ? "" : "disabled"} type="button">↩ Unassign Pending</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join("")
+        : '<div class="muted small">No team members yet. Click + Add Caller to invite your calling team.</div>';
+
+      await refreshAssignPreview();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  async function executeSmartAssign(mode) {
+    const base = getAssignHubFilterPayload();
+    const payload = Object.assign({}, base, { mode });
+
+    if (mode === "even_split") {
+      const ids = Array.from(document.querySelectorAll(".hub-even-check:checked")).map((el) => el.value);
+      if (!ids.length) {
+        toast("Select at least one caller to distribute leads", "warn");
+        return;
+      }
+      payload.caller_ids = ids;
+      const maxVal = Number($("assign-even-max").value || 0);
+      if (maxVal > 0) payload.max_count = maxVal;
+    } else if (mode === "quotas") {
+      const quotas = Array.from(document.querySelectorAll(".hub-quota-input"))
+        .map((el) => ({ user_id: el.dataset.qid, count: Math.max(0, Number(el.value || 0)) }))
+        .filter((q) => q.count > 0);
+      if (!quotas.length) {
+        toast("Enter a count > 0 for at least one caller (or click Fill Evenly)", "warn");
+        return;
+      }
+      payload.quotas = quotas;
+    } else if (mode === "single") {
+      const target = $("assign-hub-single-caller").value;
+      if (target === "__UNASSIGN__") {
+        payload.mode = "unassign";
+      } else {
+        payload.target_user_id = target;
+      }
+      const maxVal = Number($("assign-single-max").value || 0);
+      if (maxVal > 0) payload.max_count = maxVal;
+    }
+
+    try {
+      const res = await api("/api/assignments/distribute", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (!res.assigned_total) {
+        toast("No matching leads to assign with current filters.", "warn");
+        return;
+      }
+      const summary = (res.breakdown || []).map((b) => `${b.name} (${b.count})`).join(", ");
+      toast(`Assigned ${res.assigned_total} leads → ${summary}`, "success");
+      $("assign-even-max").value = "";
+      $("assign-single-max").value = "";
+      await Promise.all([loadAssignHub(), loadQueueCounts(), loadLeads()]);
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  function openReclaimModal(fromUserId) {
+    const callers = state.assignOverview?.callers || state.team;
+    const fromUser = callers.find((c) => c.id === fromUserId);
+    state.reclaimFromUserId = fromUserId;
+    $("reclaim-title").textContent = `Move Leads From ${fromUser?.full_name || "Caller"}`;
+    $("reclaim-desc").textContent = `${fromUser?.to_call ?? 0} uncalled leads (${fromUser?.assigned_total ?? 0} total) currently assigned.`;
+    $("reclaim-action").value = "transfer";
+    $("reclaim-only-pending").checked = true;
+    $("reclaim-target-wrap").classList.remove("hidden");
+    const others = callers.filter((c) => c.id !== fromUserId);
+    $("reclaim-target-select").innerHTML = others.length
+      ? others.map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.full_name || c.email)} (${c.to_call ?? 0} pending)</option>`).join("")
+      : '<option value="">No other callers available</option>';
+    $("modal-reclaim").classList.remove("hidden");
+  }
+
+  async function confirmReclaimLeads() {
+    if (!state.reclaimFromUserId) return;
+    const action = $("reclaim-action").value;
+    const body = {
+      from_user_id: state.reclaimFromUserId,
+      only_pending: $("reclaim-only-pending").checked,
+      action,
+      to_user_id: action === "transfer" ? $("reclaim-target-select").value || null : null,
+    };
+    try {
+      const res = await api("/api/assignments/reclaim", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      closeModals();
+      if (!res.moved) {
+        toast("No matching leads to move.", "info");
+        return;
+      }
+      const summary = (res.breakdown || []).map((b) => `${b.name} (${b.count})`).join(", ");
+      toast(`Moved ${res.moved} leads → ${summary}`, "success");
+      await Promise.all([loadAssignHub(), loadQueueCounts(), loadLeads()]);
+    } catch (err) {
+      toast(err.message, "error");
+    }
   }
 
   // ── Secondary Views: Follow-Ups, Analytics, Team & Devices ──────────────────
@@ -1406,6 +1903,7 @@
     document.querySelectorAll(".view").forEach((v) => {
       v.classList.toggle("active", v.id === `view-${viewName}`);
     });
+    if (viewName === "assign") loadAssignHub();
     if (viewName === "followups") loadFollowupsView();
     if (viewName === "analytics") loadAnalyticsView();
     if (viewName === "team") loadTeamAndDevicesView();
@@ -1464,6 +1962,66 @@
     if ($("btn-incoming-speaker")) $("btn-incoming-speaker").onclick = () => sendCallControl("ANSWER_CALL", { speaker: true });
     if ($("btn-incoming-decline")) $("btn-incoming-decline").onclick = () => sendCallControl("REJECT_CALL");
 
+    // Setup Banner, Queue Pills, Admin Scope Pills & Start Calling
+    if ($("btn-dismiss-setup")) {
+      $("btn-dismiss-setup").onclick = () => {
+        state.setupBannerDismissed = true;
+        $("phone-setup-banner").classList.add("hidden");
+      };
+    }
+    if ($("btn-setup-open-devices")) {
+      $("btn-setup-open-devices").onclick = () => switchView("team");
+    }
+    if ($("btn-toggle-filters")) {
+      $("btn-toggle-filters").onclick = () => {
+        state.filtersOpen = !state.filtersOpen;
+        $("filters-bar").classList.toggle("hidden", !state.filtersOpen);
+        $("btn-toggle-filters").classList.toggle("active", state.filtersOpen);
+      };
+    }
+    if ($("btn-quick-assign-tab")) {
+      $("btn-quick-assign-tab").onclick = () => switchView("assign");
+    }
+    if ($("queue-pills")) {
+      $("queue-pills").onclick = (e) => {
+        const btn = e.target.closest(".q-pill");
+        if (!btn) return;
+        state.queueFilter = btn.dataset.queue;
+        state.page = 0;
+        syncQueuePillsUI();
+        loadLeads();
+      };
+    }
+    if ($("admin-scope-pills")) {
+      $("admin-scope-pills").onclick = (e) => {
+        const btn = e.target.closest(".scope-pill");
+        if (!btn) return;
+        state.adminScope = btn.dataset.scope;
+        $("filter-assignee").value = state.adminScope;
+        state.page = 0;
+        syncAdminScopeUI();
+        Promise.all([loadQueueCounts(), loadLeads()]);
+      };
+    }
+    if ($("btn-start-queue")) {
+      $("btn-start-queue").onclick = async () => {
+        if (!state.autoDial) toggleAutoDial();
+        if (state.queueFilter !== "to_call") {
+          state.queueFilter = "to_call";
+          state.page = 0;
+          syncQueuePillsUI();
+          await loadLeads();
+        }
+        const firstCallable = state.leads.find((l) => l.number_status === "Valid" && l.number);
+        if (!firstCallable) {
+          toast("No callable leads in your To Call queue right now.", "warn");
+          return;
+        }
+        selectLead(firstCallable.id);
+        await dialSelectedLead(firstCallable);
+      };
+    }
+
     // Filters
     let searchDebounce = null;
     $("filter-search").oninput = () => {
@@ -1471,24 +2029,36 @@
       searchDebounce = setTimeout(() => { state.page = 0; loadLeads(); }, 260);
     };
     [
-      "filter-coaching", "filter-school", "filter-grade", "filter-group",
+      "filter-campaign", "filter-coaching", "filter-school", "filter-grade", "filter-group",
       "filter-num-status", "filter-call-status", "filter-assignee", "filter-dupes",
     ].forEach((id) => {
-      $(id).onchange = () => { state.page = 0; loadLeads(); };
+      if (!$(id)) return;
+      $(id).onchange = () => {
+        if (id === "filter-assignee") {
+          const v = $("filter-assignee").value;
+          state.adminScope = ["", "mine", "unassigned"].includes(v) ? v : "";
+          syncAdminScopeUI();
+          loadQueueCounts();
+        }
+        state.page = 0;
+        loadLeads();
+      };
     });
 
     $("btn-clear-filters").onclick = () => {
       $("filter-search").value = "";
       [
-        "filter-coaching", "filter-school", "filter-grade", "filter-group",
+        "filter-campaign", "filter-coaching", "filter-school", "filter-grade", "filter-group",
         "filter-num-status", "filter-call-status", "filter-assignee",
-      ].forEach((id) => ($(id).value = ""));
+      ].forEach((id) => { if ($(id)) $(id).value = ""; });
       $("filter-dupes").checked = false;
+      state.adminScope = "";
+      syncAdminScopeUI();
       state.page = 0;
-      loadLeads();
+      Promise.all([loadQueueCounts(), loadLeads()]);
     };
 
-    $("btn-refresh").onclick = () => Promise.all([loadFilters(), loadLeads()]);
+    $("btn-refresh").onclick = () => Promise.all([loadFilters(), loadQueueCounts(), loadLeads()]);
     $("btn-prev-page").onclick = () => { if (state.page > 0) { state.page--; loadLeads(); } };
     $("btn-next-page").onclick = () => { state.page++; loadLeads(); };
 
@@ -1586,9 +2156,171 @@
     $("form-manual-call").onsubmit = handleManualCallSubmit;
 
     if ($("btn-add-member")) {
-      $("btn-add-member").onclick = () => $("modal-add-member").classList.remove("hidden");
+      $("btn-add-member").onclick = () => {
+        if ($("member-created-box")) $("member-created-box").classList.add("hidden");
+        $("modal-add-member").classList.remove("hidden");
+      };
+    }
+    if ($("btn-assign-add-member")) {
+      $("btn-assign-add-member").onclick = () => {
+        if ($("member-created-box")) $("member-created-box").classList.add("hidden");
+        $("modal-add-member").classList.remove("hidden");
+      };
+    }
+    if ($("btn-copy-member-invite")) {
+      $("btn-copy-member-invite").onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(state.lastCreatedInviteText || "");
+          toast("Copied login & APK setup instructions to clipboard!", "success");
+        } catch (_) {
+          toast("Could not access clipboard — please copy manually.", "warn");
+        }
+      };
     }
     $("form-add-member").onsubmit = handleAddTeamMember;
+
+    if ($("csv-assign-mode")) {
+      $("csv-assign-mode").onchange = (e) => {
+        $("csv-assign-caller-wrap").classList.toggle("hidden", e.target.value !== "single");
+      };
+    }
+
+    // Smart Call Assignment Hub events
+    if ($("btn-refresh-assign")) $("btn-refresh-assign").onclick = loadAssignHub;
+    if ($("btn-assign-import")) $("btn-assign-import").onclick = () => $("modal-import-csv").classList.remove("hidden");
+    if ($("assign-source-pills")) {
+      $("assign-source-pills").onclick = (e) => {
+        const btn = e.target.closest(".scope-pill");
+        if (!btn) return;
+        state.assignSource = btn.dataset.asrc;
+        document.querySelectorAll("#assign-source-pills .scope-pill").forEach((b) => {
+          b.classList.toggle("active", b.dataset.asrc === state.assignSource);
+        });
+        $("assign-from-caller-wrap").classList.toggle("hidden", state.assignSource !== "caller");
+        refreshAssignPreview();
+      };
+    }
+    [
+      "assign-from-caller", "assign-filter-campaign", "assign-filter-school",
+      "assign-filter-grade", "assign-filter-coaching", "assign-valid-only", "assign-pending-only",
+    ].forEach((id) => {
+      if ($(id)) $(id).onchange = refreshAssignPreview;
+    });
+    if ($("btn-assign-reset-filters")) {
+      $("btn-assign-reset-filters").onclick = () => {
+        state.assignSource = "unassigned";
+        document.querySelectorAll("#assign-source-pills .scope-pill").forEach((b) => {
+          b.classList.toggle("active", b.dataset.asrc === "unassigned");
+        });
+        $("assign-from-caller-wrap").classList.add("hidden");
+        ["assign-filter-campaign", "assign-filter-school", "assign-filter-grade", "assign-filter-coaching"].forEach((id) => {
+          if ($(id)) $(id).value = "";
+        });
+        $("assign-valid-only").checked = true;
+        $("assign-pending-only").checked = true;
+        refreshAssignPreview();
+      };
+    }
+    if ($("assign-hub-modes")) {
+      $("assign-hub-modes").onclick = (e) => {
+        const btn = e.target.closest(".mode-tab");
+        if (!btn) return;
+        state.assignMode = btn.dataset.amode;
+        document.querySelectorAll("#assign-hub-modes .mode-tab").forEach((b) => {
+          b.classList.toggle("active", b.dataset.amode === state.assignMode);
+        });
+        $("amode-even").classList.toggle("hidden", state.assignMode !== "even_split");
+        $("amode-quotas").classList.toggle("hidden", state.assignMode !== "quotas");
+        $("amode-single").classList.toggle("hidden", state.assignMode !== "single");
+      };
+    }
+    if ($("assign-even-max")) $("assign-even-max").oninput = updateEvenSplitPreview;
+    if ($("assign-even-callers")) {
+      $("assign-even-callers").onchange = (e) => {
+        const chk = e.target.closest(".hub-even-check");
+        if (chk) chk.closest(".caller-pick-row")?.classList.toggle("selected", chk.checked);
+        updateEvenSplitPreview();
+      };
+    }
+    if ($("assign-quota-list")) {
+      $("assign-quota-list").oninput = updateQuotaSummary;
+      $("assign-quota-list").onclick = (e) => {
+        const btn = e.target.closest("[data-qadd]");
+        if (!btn) return;
+        const input = $("assign-quota-list").querySelector(`.hub-quota-input[data-qid="${btn.dataset.qadd}"]`);
+        if (input) {
+          input.value = String(Math.max(0, Number(input.value || 0)) + Number(btn.dataset.amt || 0));
+          updateQuotaSummary();
+        }
+      };
+    }
+    if ($("btn-quota-fill-even")) {
+      $("btn-quota-fill-even").onclick = () => {
+        const inputs = Array.from(document.querySelectorAll(".hub-quota-input"));
+        if (!inputs.length) return;
+        const callers = state.assignOverview?.callers || [];
+        const callerRoleIds = new Set(callers.filter((c) => c.role === "caller" && c.is_active).map((c) => c.id));
+        const targets = callerRoleIds.size ? inputs.filter((el) => callerRoleIds.has(el.dataset.qid)) : inputs;
+        inputs.forEach((el) => (el.value = "0"));
+        const base = Math.floor(state.assignMatchCount / targets.length);
+        const rem = state.assignMatchCount % targets.length;
+        targets.forEach((el, idx) => (el.value = String(base + (idx < rem ? 1 : 0))));
+        updateQuotaSummary();
+      };
+    }
+    if ($("btn-quota-clear")) {
+      $("btn-quota-clear").onclick = () => {
+        document.querySelectorAll(".hub-quota-input").forEach((el) => (el.value = "0"));
+        updateQuotaSummary();
+      };
+    }
+    if ($("btn-run-even")) $("btn-run-even").onclick = () => executeSmartAssign("even_split");
+    if ($("btn-run-quotas")) $("btn-run-quotas").onclick = () => executeSmartAssign("quotas");
+    if ($("btn-run-single")) $("btn-run-single").onclick = () => executeSmartAssign("single");
+
+    if ($("assign-workload-list")) {
+      $("assign-workload-list").onclick = async (e) => {
+        const viewBtn = e.target.closest("[data-wl-view]");
+        if (viewBtn) {
+          const uid = viewBtn.dataset.wlView;
+          $("filter-assignee").value = uid;
+          state.adminScope = "";
+          syncAdminScopeUI();
+          state.queueFilter = "to_call";
+          syncQueuePillsUI();
+          state.page = 0;
+          switchView("dialer");
+          await Promise.all([loadQueueCounts(), loadLeads()]);
+          return;
+        }
+        const trBtn = e.target.closest("[data-wl-transfer]");
+        if (trBtn) {
+          openReclaimModal(trBtn.dataset.wlTransfer);
+          return;
+        }
+        const unBtn = e.target.closest("[data-wl-unassign]");
+        if (unBtn) {
+          const uid = unBtn.dataset.wlUnassign;
+          if (!confirm(`Return all uncalled / pending leads from ${getCallerName(uid)} back to the Unassigned Pool?`)) return;
+          try {
+            const res = await api("/api/assignments/reclaim", {
+              method: "POST",
+              body: JSON.stringify({ from_user_id: uid, only_pending: true, action: "unassign" }),
+            });
+            toast(`Returned ${res.moved} pending leads to Unassigned Pool`, "success");
+            await Promise.all([loadAssignHub(), loadQueueCounts(), loadLeads()]);
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        }
+      };
+    }
+    if ($("reclaim-action")) {
+      $("reclaim-action").onchange = (e) => {
+        $("reclaim-target-wrap").classList.toggle("hidden", e.target.value !== "transfer");
+      };
+    }
+    if ($("btn-confirm-reclaim")) $("btn-confirm-reclaim").onclick = confirmReclaimLeads;
 
     $("btn-add-lead").onclick = () => $("modal-add-lead").classList.remove("hidden");
     $("btn-import-csv").onclick = () => $("modal-import-csv").classList.remove("hidden");

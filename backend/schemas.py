@@ -79,6 +79,38 @@ class BulkAssignRequest(BaseModel):
     round_robin_user_ids: list[str] | None = None  # optional even split across callers
 
 
+class AssignmentFilter(BaseModel):
+    scope: Literal["unassigned", "all", "caller"] = "unassigned"
+    source_caller_id: str | None = None
+    campaign_id: int | None = None
+    school: str = ""
+    grade: str = ""
+    coaching_center: str = ""
+    valid_only: bool = True
+    pending_only: bool = True
+
+
+class CallerQuotaItem(BaseModel):
+    user_id: str
+    count: int = Field(ge=0, le=50000)
+
+
+class SmartAssignRequest(AssignmentFilter):
+    mode: Literal["even_split", "quotas", "single", "unassign"] = "even_split"
+    caller_ids: list[str] = Field(default_factory=list)
+    quotas: list[CallerQuotaItem] = Field(default_factory=list)
+    target_user_id: str | None = None
+    max_count: int | None = Field(default=None, ge=1, le=50000)
+
+
+class ReclaimLeadsRequest(BaseModel):
+    from_user_id: str
+    only_pending: bool = True
+    action: Literal["unassign", "transfer", "split_team"] = "unassign"
+    to_user_id: str | None = None
+    split_caller_ids: list[str] = Field(default_factory=list)
+
+
 class DeviceSimUpdate(BaseModel):
     selected_sim_slot: int = Field(ge=0, le=3)
 

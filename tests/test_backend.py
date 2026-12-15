@@ -88,13 +88,46 @@ def test_fastapi_routes_and_auth_guards():
 
     # Auth guards must reject unauthenticated requests
     assert client.get("/api/leads").status_code == 401
+    assert client.get("/api/leads/queue-counts").status_code == 401
     assert client.get("/api/devices").status_code == 401
     assert client.get("/api/analytics/summary").status_code == 401
     assert client.get("/api/sync").status_code == 401
+    assert client.get("/api/assignments/overview").status_code == 401
+    assert client.post("/api/assignments/preview", json={}).status_code == 401
+    assert client.post("/api/assignments/distribute", json={"mode": "even_split"}).status_code == 401
+    assert client.post("/api/assignments/reclaim", json={"from_user_id": "u1"}).status_code == 401
+
+    # Verify new Smart Assign UI & Queue controls are served
+    assert "view-assign" in r_index.text
+    assert "queue-pills" in r_index.text
+    assert "/api/assignments/overview" in r_js.text
+    assert "/api/assignments/distribute" in r_js.text
 
     # Verify Vercel native FastAPI entrypoint imports cleanly
     from main import app as vercel_app
     assert vercel_app is app
+
+
+def test_queue_and_assignment_filter_builders():
+    from backend.main import _build_assignment_filter_params, _build_lead_filter_params
+    from backend.schemas import AssignmentFilter
+
+    p_to_call = dict(_build_lead_filter_params(queue_filter="to_call"))
+    assert p_to_call["number_status"] == "eq.Valid"
+    assert "Pending" in p_to_call["call_status"]
+
+    # Combining callbacks + search uses PostgREST and=(...) cleanly without key collision
+    p_combo = _build_lead_filter_params(queue_filter="callbacks", search="Rahim")
+    keys = [k for k, _ in p_combo]
+    assert "and" in keys
+    assert "or" not in keys
+
+    af = AssignmentFilter(scope="unassigned", school="Ideal", valid_only=True, pending_only=True)
+    p_assign = dict(_build_assignment_filter_params(af))
+    assert p_assign["assigned_to"] == "is.null"
+    assert p_assign["school"] == "eq.Ideal"
+    assert p_assign["number_status"] == "eq.Valid"
+    assert "Pending" in p_assign["call_status"]
 
 
 def test_multisheet_xlsx_and_core_only_blank_fields():

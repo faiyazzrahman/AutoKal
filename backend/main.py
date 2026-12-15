@@ -31,6 +31,7 @@ from .phone_utils import (
     parse_spreadsheet_leads,
 )
 from .schemas import (
+    AssignmentFilter,
     BulkAssignRequest,
     BulkDeleteRequest,
     CallControlRequest,
@@ -40,8 +41,10 @@ from .schemas import (
     LeadCreate,
     LeadUpdate,
     LoginRequest,
+    ReclaimLeadsRequest,
     RefreshRequest,
     SignupRequest,
+    SmartAssignRequest,
     TeamMemberCreate,
     TeamMemberUpdate,
 )
@@ -139,6 +142,11 @@ def _compute_device_online(device: dict[str, Any]) -> dict[str, Any]:
     return enriched
 
 
+TO_CALL_STATUSES = ("Pending", "Calling", "Callback", "No Answer", "Switched Off", "Busy")
+COMPLETED_STATUSES = ("Interested", "Admitted", "Not Interested", "Wrong Number", "Completed")
+NEEDS_FIX_NUMBER_STATUSES = ("Manual Input Needed", "Missing", "Invalid")
+
+
 def _build_lead_filter_params(
     *,
     search: str = "",
@@ -152,6 +160,7 @@ def _build_lead_filter_params(
     campaign_id: int | None = None,
     duplicates_only: bool = False,
     followups_only: bool = False,
+    queue_filter: str = "",
 ) -> list[tuple[str, str]]:
     params: list[tuple[str, str]] = [("select", "*")]
     if coaching_center:
@@ -176,14 +185,77 @@ def _build_lead_filter_params(
         params.append(("duplicate_number", "eq.true"))
     if followups_only:
         params.append(("next_followup_at", "not.is.null"))
+
+    or_clauses: list[str] = []
+    if queue_filter == "to_call":
+        if not number_status:
+            params.append(("number_status", "eq.Valid"))
+        if not call_status:
+            params.append(("call_status", f"in.({','.join(TO_CALL_STATUSES)})"))
+    elif queue_filter == "completed":
+        if not call_status:
+            params.append(("call_status", f"in.({','.join(COMPLETED_STATUSES)})"))
+    elif queue_filter == "needs_fix":
+        if not number_status:
+            params.append(("number_status", f"in.({','.join(NEEDS_FIX_NUMBER_STATUSES)})"))
+    elif queue_filter == "callbacks":
+        or_clauses.append("or(call_status.eq.Callback,next_followup_at.not.is.null)")
+
     if search.strip():
         q = search.strip().replace(",", " ").replace("(", "").replace(")", "")
-        params.append(
-            (
-                "or",
-                f"(name.ilike.*{q}*,number.ilike.*{q}*,number_raw.ilike.*{q}*,comment.ilike.*{q}*,school.ilike.*{q}*)",
-            )
+        or_clauses.append(
+            f"or(name.ilike.*{q}*,number.ilike.*{q}*,number_raw.ilike.*{q}*,comment.ilike.*{q}*,school.ilike.*{q}*)"
         )
+
+    if len(or_clauses) == 1:
+        # Strip leading "or" wrapper for top-level PostgREST or=(...)
+        params.append(("or", or_clauses[0][2:]))
+    elif len(or_clauses) > 1:
+        params.append(("and", f"({','.join(or_clauses)})"))
+
+    return params
+
+
+async def _chunked_assign_ids(
+    token: str,
+    lead_ids: list[int],
+    assigned_to: str | None,
+    chunk_size: int = 150,
+) -> int:
+    updated = 0
+    for i in range(0, len(lead_ids), chunk_size):
+        chunk = lead_ids[i : i + chunk_size]
+        if not chunk:
+            continue
+        ids_csv = ",".join(str(x) for x in chunk)
+        res = await sb.update(
+            token,
+            "leads",
+            {"id": f"in.({ids_csv})"},
+            {"assigned_to": assigned_to},
+        )
+        updated += len(res)
+    return updated
+
+
+def _build_assignment_filter_params(body: AssignmentFilter) -> list[tuple[str, str]]:
+    params: list[tuple[str, str]] = [("select", "id")]
+    if body.scope == "unassigned":
+        params.append(("assigned_to", "is.null"))
+    elif body.scope == "caller" and body.source_caller_id:
+        params.append(("assigned_to", f"eq.{body.source_caller_id}"))
+    if body.campaign_id is not None:
+        params.append(("campaign_id", f"eq.{body.campaign_id}"))
+    if body.school:
+        params.append(("school", f"eq.{body.school}"))
+    if body.grade:
+        params.append(("grade", f"eq.{body.grade}"))
+    if body.coaching_center:
+        params.append(("coaching_center", f"eq.{body.coaching_center}"))
+    if body.valid_only:
+        params.append(("number_status", "eq.Valid"))
+    if body.pending_only:
+        params.append(("call_status", f"in.({','.join(TO_CALL_STATUSES)})"))
     return params
 
 
@@ -421,6 +493,86 @@ async def get_lead_filters(auth: AuthContext = Depends(get_auth)) -> dict[str, A
         raise _handle_sb_error(exc)
 
 
+@app.get("/api/leads/queue-counts")
+async def get_queue_counts(
+    assigned_to: str = "",
+    auth: AuthContext = Depends(get_auth),
+) -> dict[str, Any]:
+    """Fast queue-pill counts for the caller/admin calling workspace."""
+    try:
+        rows, _ = await sb.select(
+            auth.token,
+            "leads",
+            {
+                "select": "id,assigned_to,number_status,call_status,next_followup_at,last_called_at",
+                "limit": "10000",
+            },
+        )
+        today_str = datetime.now(timezone.utc).date().isoformat()
+        unassigned_total = 0
+        unassigned_valid = 0
+        my_to_call = 0
+        my_called_today = 0
+
+        scoped: list[dict[str, Any]] = []
+        for r in rows:
+            uid = r.get("assigned_to")
+            is_valid = r.get("number_status") == "Valid"
+            st = r.get("call_status") or "Pending"
+            if uid is None:
+                unassigned_total += 1
+                if is_valid and st in TO_CALL_STATUSES:
+                    unassigned_valid += 1
+            if uid == auth.user_id:
+                if is_valid and st in TO_CALL_STATUSES:
+                    my_to_call += 1
+                if (r.get("last_called_at") or "").startswith(today_str):
+                    my_called_today += 1
+
+            # Determine if row belongs to active view scope
+            if auth.is_admin:
+                if assigned_to == "unassigned":
+                    if uid is not None:
+                        continue
+                elif assigned_to == "mine":
+                    if uid != auth.user_id:
+                        continue
+                elif assigned_to:
+                    if uid != assigned_to:
+                        continue
+            scoped.append(r)
+
+        to_call = 0
+        callbacks = 0
+        completed = 0
+        needs_fix = 0
+        for r in scoped:
+            st = r.get("call_status") or "Pending"
+            ns = r.get("number_status") or ""
+            if ns == "Valid" and st in TO_CALL_STATUSES:
+                to_call += 1
+            if st == "Callback" or r.get("next_followup_at"):
+                callbacks += 1
+            if st in COMPLETED_STATUSES:
+                completed += 1
+            if ns in NEEDS_FIX_NUMBER_STATUSES:
+                needs_fix += 1
+
+        return {
+            "all": len(scoped),
+            "to_call": to_call,
+            "callbacks": callbacks,
+            "completed": completed,
+            "needs_fix": needs_fix,
+            "unassigned_total": unassigned_total,
+            "unassigned_valid": unassigned_valid,
+            "my_to_call": my_to_call,
+            "my_called_today": my_called_today,
+        }
+    except SupabaseAPIError as exc:
+        raise _handle_sb_error(exc)
+
+
 @app.get("/api/leads")
 async def list_leads(
     search: str = "",
@@ -434,6 +586,7 @@ async def list_leads(
     campaign_id: int | None = None,
     duplicates_only: bool = False,
     followups_only: bool = False,
+    queue_filter: str = "",
     sort_by: str = "id",
     sort_dir: str = "asc",
     limit: int = Query(default=200, ge=1, le=1000),
@@ -456,6 +609,7 @@ async def list_leads(
     }
     col = sort_by if sort_by in allowed_sort else "id"
     direction = "desc" if sort_dir.lower() == "desc" else "asc"
+    effective_assigned = auth.user_id if assigned_to == "mine" else assigned_to
     params = _build_lead_filter_params(
         search=search,
         coaching_center=coaching_center,
@@ -464,10 +618,11 @@ async def list_leads(
         group_name=group_name,
         number_status=number_status,
         call_status=call_status,
-        assigned_to=assigned_to,
+        assigned_to=effective_assigned,
         campaign_id=campaign_id,
         duplicates_only=duplicates_only,
         followups_only=followups_only,
+        queue_filter=queue_filter,
     )
     params.extend(
         [
@@ -634,24 +789,306 @@ async def bulk_assign_leads(
                 buckets[targets[idx % len(targets)]].append(lead_id)
             for uid, ids in buckets.items():
                 if ids:
-                    ids_csv = ",".join(str(i) for i in ids)
-                    res = await sb.update(
-                        auth.token,
-                        "leads",
-                        {"id": f"in.({ids_csv})"},
-                        {"assigned_to": uid},
-                    )
-                    updated_count += len(res)
+                    updated_count += await _chunked_assign_ids(auth.token, ids, uid)
         else:
-            ids_csv = ",".join(str(i) for i in body.lead_ids)
-            res = await sb.update(
-                auth.token,
-                "leads",
-                {"id": f"in.({ids_csv})"},
-                {"assigned_to": body.assigned_to},
-            )
-            updated_count = len(res)
+            updated_count = await _chunked_assign_ids(auth.token, body.lead_ids, body.assigned_to)
         return {"updated": updated_count}
+    except SupabaseAPIError as exc:
+        raise _handle_sb_error(exc)
+
+
+# ── Smart Call Assignment Hub (Admin) ─────────────────────────────────────────
+
+@app.get("/api/assignments/overview")
+async def assignments_overview(auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+    if not auth.is_admin:
+        raise HTTPException(status_code=403, detail="Admin access required")
+    try:
+        leads, _ = await sb.select(
+            auth.token,
+            "leads",
+            {
+                "select": "id,campaign_id,coaching_center,school,grade,number_status,call_status,attempts,assigned_to",
+                "limit": "10000",
+            },
+        )
+        campaigns, _ = await sb.select(
+            auth.token,
+            "campaigns",
+            {"select": "id,name,source_file,created_at", "order": "created_at.desc"},
+        )
+        profiles, _ = await sb.select(
+            auth.token,
+            "profiles",
+            {"select": "id,full_name,email,role,is_active", "order": "created_at.asc"},
+        )
+        devices_raw, _ = await sb.select(
+            auth.token,
+            "devices",
+            {"select": "id,user_id,device_name,status,last_seen_at", "order": "last_seen_at.desc"},
+        )
+        device_by_user: dict[str, dict[str, Any]] = {}
+        for d in devices_raw:
+            enriched = _compute_device_online(d)
+            uid = enriched.get("user_id")
+            if uid and (uid not in device_by_user or enriched["is_online"]):
+                device_by_user[uid] = enriched
+
+        caller_stats: dict[str, dict[str, Any]] = {}
+        for p in profiles:
+            dev = device_by_user.get(p["id"])
+            caller_stats[p["id"]] = {
+                "id": p["id"],
+                "full_name": p.get("full_name") or p.get("email") or "Caller",
+                "email": p.get("email") or "",
+                "role": p.get("role") or "caller",
+                "is_active": bool(p.get("is_active", True)),
+                "assigned_total": 0,
+                "to_call": 0,
+                "called": 0,
+                "interested": 0,
+                "completed": 0,
+                "device_online": bool(dev and dev.get("is_online")),
+                "device_name": dev.get("device_name") if dev else None,
+            }
+
+        camp_counts: dict[int, dict[str, int]] = {}
+        unassigned_total = 0
+        unassigned_valid = 0
+        unassigned_to_call = 0
+        assigned_total = 0
+        total_to_call = 0
+        schools_set: set[str] = set()
+        grades_set: set[str] = set()
+        coaching_set: set[str] = set()
+
+        for r in leads:
+            uid = r.get("assigned_to")
+            ns = r.get("number_status") or ""
+            st = r.get("call_status") or "Pending"
+            is_valid = ns == "Valid"
+            is_to_call = is_valid and st in TO_CALL_STATUSES
+            is_completed = st in COMPLETED_STATUSES
+
+            if r.get("school"):
+                schools_set.add(r["school"])
+            if r.get("grade"):
+                grades_set.add(r["grade"])
+            if r.get("coaching_center"):
+                coaching_set.add(r["coaching_center"])
+
+            cid = r.get("campaign_id")
+            if cid is not None:
+                cc = camp_counts.setdefault(cid, {"total": 0, "unassigned": 0, "unassigned_to_call": 0})
+                cc["total"] += 1
+                if uid is None:
+                    cc["unassigned"] += 1
+                    if is_to_call:
+                        cc["unassigned_to_call"] += 1
+
+            if is_to_call:
+                total_to_call += 1
+
+            if uid is None:
+                unassigned_total += 1
+                if is_valid:
+                    unassigned_valid += 1
+                if is_to_call:
+                    unassigned_to_call += 1
+            else:
+                assigned_total += 1
+                st_entry = caller_stats.get(uid)
+                if st_entry:
+                    st_entry["assigned_total"] += 1
+                    if is_to_call:
+                        st_entry["to_call"] += 1
+                    if int(r.get("attempts") or 0) > 0:
+                        st_entry["called"] += 1
+                    if st in ("Interested", "Admitted"):
+                        st_entry["interested"] += 1
+                    if is_completed:
+                        st_entry["completed"] += 1
+
+        enriched_campaigns = [
+            {
+                "id": c["id"],
+                "name": c["name"],
+                "source_file": c.get("source_file") or "",
+                "total": camp_counts.get(c["id"], {}).get("total", 0),
+                "unassigned": camp_counts.get(c["id"], {}).get("unassigned", 0),
+                "unassigned_to_call": camp_counts.get(c["id"], {}).get("unassigned_to_call", 0),
+            }
+            for c in campaigns
+            if camp_counts.get(c["id"], {}).get("total", 0) > 0
+        ]
+
+        return {
+            "summary": {
+                "total_leads": len(leads),
+                "unassigned_total": unassigned_total,
+                "unassigned_valid": unassigned_valid,
+                "unassigned_to_call": unassigned_to_call,
+                "assigned_total": assigned_total,
+                "total_to_call": total_to_call,
+            },
+            "campaigns": enriched_campaigns,
+            "filters": {
+                "schools": sorted(schools_set),
+                "grades": sorted(grades_set),
+                "coaching_centers": sorted(coaching_set),
+            },
+            "callers": list(caller_stats.values()),
+        }
+    except SupabaseAPIError as exc:
+        raise _handle_sb_error(exc)
+
+
+@app.post("/api/assignments/preview")
+async def preview_assignment_pool(
+    body: AssignmentFilter,
+    auth: AuthContext = Depends(get_auth),
+) -> dict[str, Any]:
+    if not auth.is_admin:
+        raise HTTPException(status_code=403, detail="Admin access required")
+    try:
+        params = _build_assignment_filter_params(body)
+        params.extend([("limit", "1")])
+        _, total = await sb.select(auth.token, "leads", params, with_count=True)
+        return {"matching_count": total or 0}
+    except SupabaseAPIError as exc:
+        raise _handle_sb_error(exc)
+
+
+@app.post("/api/assignments/distribute")
+async def distribute_assignments(
+    body: SmartAssignRequest,
+    auth: AuthContext = Depends(get_auth),
+) -> dict[str, Any]:
+    if not auth.is_admin:
+        raise HTTPException(status_code=403, detail="Admin access required")
+    try:
+        params = _build_assignment_filter_params(body)
+        params.extend([("order", "id.asc"), ("limit", "5000")])
+        rows, _ = await sb.select(auth.token, "leads", params)
+        matching_ids = [r["id"] for r in rows]
+        matching_total = len(matching_ids)
+        if not matching_ids:
+            return {"assigned_total": 0, "matching_total": 0, "breakdown": []}
+
+        profiles, _ = await sb.select(auth.token, "profiles", {"select": "id,full_name,email"})
+        name_map = {p["id"]: (p.get("full_name") or p.get("email") or p["id"][:8]) for p in profiles}
+
+        if body.max_count is not None and body.mode != "quotas":
+            matching_ids = matching_ids[: body.max_count]
+
+        buckets: dict[str | None, list[int]] = {}
+        if body.mode == "even_split":
+            targets = [u for u in body.caller_ids if u]
+            if not targets:
+                raise HTTPException(status_code=400, detail="Select at least one caller to split leads")
+            for u in targets:
+                buckets[u] = []
+            for idx, lid in enumerate(matching_ids):
+                buckets[targets[idx % len(targets)]].append(lid)
+        elif body.mode == "quotas":
+            valid_quotas = [q for q in body.quotas if q.user_id and q.count > 0]
+            if not valid_quotas:
+                raise HTTPException(status_code=400, detail="Enter a number > 0 for at least one caller")
+            cursor = 0
+            for q in valid_quotas:
+                if cursor >= len(matching_ids):
+                    break
+                take = matching_ids[cursor : cursor + q.count]
+                cursor += len(take)
+                if take:
+                    buckets.setdefault(q.user_id, []).extend(take)
+        elif body.mode == "single":
+            if not body.target_user_id:
+                raise HTTPException(status_code=400, detail="Select a target caller")
+            buckets[body.target_user_id] = matching_ids
+        elif body.mode == "unassign":
+            buckets[None] = matching_ids
+
+        assigned_total = 0
+        breakdown: list[dict[str, Any]] = []
+        for uid, ids in buckets.items():
+            if not ids:
+                continue
+            cnt = await _chunked_assign_ids(auth.token, ids, uid)
+            assigned_total += cnt
+            breakdown.append(
+                {
+                    "user_id": uid,
+                    "name": "Unassigned Pool" if uid is None else name_map.get(uid, uid[:8]),
+                    "count": cnt,
+                }
+            )
+
+        return {
+            "assigned_total": assigned_total,
+            "matching_total": matching_total,
+            "breakdown": breakdown,
+        }
+    except SupabaseAPIError as exc:
+        raise _handle_sb_error(exc)
+
+
+@app.post("/api/assignments/reclaim")
+async def reclaim_caller_leads(
+    body: ReclaimLeadsRequest,
+    auth: AuthContext = Depends(get_auth),
+) -> dict[str, Any]:
+    if not auth.is_admin:
+        raise HTTPException(status_code=403, detail="Admin access required")
+    try:
+        params: list[tuple[str, str]] = [
+            ("select", "id"),
+            ("assigned_to", f"eq.{body.from_user_id}"),
+            ("order", "id.asc"),
+            ("limit", "5000"),
+        ]
+        if body.only_pending:
+            params.append(("call_status", f"in.({','.join(TO_CALL_STATUSES)})"))
+        rows, _ = await sb.select(auth.token, "leads", params)
+        ids = [r["id"] for r in rows]
+        if not ids:
+            return {"moved": 0, "breakdown": []}
+
+        profiles, _ = await sb.select(auth.token, "profiles", {"select": "id,full_name,email,role,is_active"})
+        name_map = {p["id"]: (p.get("full_name") or p.get("email") or p["id"][:8]) for p in profiles}
+
+        moved = 0
+        breakdown: list[dict[str, Any]] = []
+        if body.action == "unassign":
+            moved = await _chunked_assign_ids(auth.token, ids, None)
+            breakdown.append({"user_id": None, "name": "Unassigned Pool", "count": moved})
+        elif body.action == "transfer":
+            if not body.to_user_id:
+                raise HTTPException(status_code=400, detail="Select a caller to transfer leads to")
+            moved = await _chunked_assign_ids(auth.token, ids, body.to_user_id)
+            breakdown.append({"user_id": body.to_user_id, "name": name_map.get(body.to_user_id, ""), "count": moved})
+        elif body.action == "split_team":
+            targets = [u for u in body.split_caller_ids if u and u != body.from_user_id]
+            if not targets:
+                targets = [
+                    p["id"]
+                    for p in profiles
+                    if p["id"] != body.from_user_id and p.get("is_active", True) and p.get("role") == "caller"
+                ]
+            if not targets:
+                targets = [p["id"] for p in profiles if p["id"] != body.from_user_id and p.get("is_active", True)]
+            if not targets:
+                raise HTTPException(status_code=400, detail="No other active callers available to split across")
+            buckets: dict[str, list[int]] = {u: [] for u in targets}
+            for idx, lid in enumerate(ids):
+                buckets[targets[idx % len(targets)]].append(lid)
+            for uid, chunk_ids in buckets.items():
+                if chunk_ids:
+                    cnt = await _chunked_assign_ids(auth.token, chunk_ids, uid)
+                    moved += cnt
+                    breakdown.append({"user_id": uid, "name": name_map.get(uid, uid[:8]), "count": cnt})
+
+        return {"moved": moved, "breakdown": breakdown}
     except SupabaseAPIError as exc:
         raise _handle_sb_error(exc)
 
@@ -663,6 +1100,7 @@ async def _import_parsed_leads(
     sheets_processed: list[str],
     campaign_name: str | None = None,
     assign_to: str | None = None,
+    assign_mode: str = "unassigned",
 ) -> dict[str, Any]:
     if not parsed:
         raise HTTPException(status_code=400, detail="File contains no importable rows")
@@ -682,11 +1120,24 @@ async def _import_parsed_leads(
         },
     )
     campaign = camp_rows[0]
-    effective_assignee = assign_to if auth.is_admin else auth.user_id
 
-    for row in parsed:
+    rr_targets: list[str] = []
+    if auth.is_admin and assign_mode == "even_split":
+        profs, _ = await sb.select(auth.token, "profiles", {"select": "id,role,is_active", "order": "created_at.asc"})
+        rr_targets = [p["id"] for p in profs if p.get("is_active", True) and p.get("role") == "caller"]
+        if not rr_targets:
+            rr_targets = [p["id"] for p in profs if p.get("is_active", True)]
+
+    for idx, row in enumerate(parsed):
         row["campaign_id"] = campaign["id"]
-        row["assigned_to"] = effective_assignee
+        if not auth.is_admin:
+            row["assigned_to"] = auth.user_id
+        elif assign_mode == "even_split" and rr_targets:
+            row["assigned_to"] = rr_targets[idx % len(rr_targets)]
+        elif assign_mode == "single" or assign_to:
+            row["assigned_to"] = assign_to
+        else:
+            row["assigned_to"] = None
         row["created_by"] = auth.user_id
 
     inserted = await sb.insert(auth.token, "leads", parsed, chunk_size=200)
@@ -703,6 +1154,7 @@ async def _import_parsed_leads(
         "manual_input_needed": manual_count,
         "missing": missing_count,
         "duplicates": duplicate_count,
+        "assign_mode": assign_mode if auth.is_admin else "self",
     }
 
 
@@ -711,6 +1163,7 @@ async def import_csv_upload(
     file: UploadFile = File(...),
     campaign_name: str = Query(default=""),
     assign_to: str | None = Query(default=None),
+    assign_mode: str = Query(default="unassigned"),
     only_core_fields: bool = Query(default=True),
     auth: AuthContext = Depends(get_auth),
 ) -> dict[str, Any]:
@@ -742,6 +1195,7 @@ async def import_csv_upload(
             sheets_processed=sheets_processed,
             campaign_name=campaign_name or None,
             assign_to=assign_to or None,
+            assign_mode=assign_mode,
         )
     except SupabaseAPIError as exc:
         raise _handle_sb_error(exc)
@@ -790,8 +1244,10 @@ async def export_csv(
     campaign_id: int | None = None,
     duplicates_only: bool = False,
     followups_only: bool = False,
+    queue_filter: str = "",
     auth: AuthContext = Depends(get_auth),
 ) -> PlainTextResponse:
+    effective_assigned = auth.user_id if assigned_to == "mine" else assigned_to
     params = _build_lead_filter_params(
         search=search,
         coaching_center=coaching_center,
@@ -800,10 +1256,11 @@ async def export_csv(
         group_name=group_name,
         number_status=number_status,
         call_status=call_status,
-        assigned_to=assigned_to,
+        assigned_to=effective_assigned,
         campaign_id=campaign_id,
         duplicates_only=duplicates_only,
         followups_only=followups_only,
+        queue_filter=queue_filter,
     )
     params.extend([("order", "id.asc"), ("limit", "10000")])
     try:

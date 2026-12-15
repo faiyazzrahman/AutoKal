@@ -133,8 +133,13 @@
       <nav class="sidebar">
         <button class="nav-item active" data-view="dialer" type="button">
           <span class="nav-icon">☎</span>
-          <span>Dialer &amp; Leads</span>
+          <span id="nav-label-dialer">Dialer &amp; Leads</span>
           <span id="nav-count-leads" class="nav-badge">0</span>
+        </button>
+        <button id="nav-assign" class="nav-item hidden" data-view="assign" type="button">
+          <span class="nav-icon">📋</span>
+          <span>Assign Calls</span>
+          <span id="nav-count-unassigned" class="nav-badge warn">0</span>
         </button>
         <button class="nav-item" data-view="followups" type="button">
           <span class="nav-icon">⏰</span>
@@ -143,11 +148,11 @@
         </button>
         <button class="nav-item" data-view="analytics" type="button">
           <span class="nav-icon">📊</span>
-          <span>Live Analytics</span>
+          <span id="nav-label-analytics">Live Analytics</span>
         </button>
         <button class="nav-item" data-view="team" type="button">
-          <span class="nav-icon">👥</span>
-          <span>Team &amp; Devices</span>
+          <span class="nav-icon" id="nav-icon-team">👥</span>
+          <span id="nav-label-team">Team &amp; Devices</span>
         </button>
 
         <div class="sidebar-spacer"></div>
@@ -162,28 +167,72 @@
 
       <!-- View 1: Dialer & Leads -->
       <main id="view-dialer" class="view active">
+        <!-- Quick Android Phone Setup Banner (auto-hides once phone is online) -->
+        <div id="phone-setup-banner" class="setup-banner hidden">
+          <div class="setup-banner-left">
+            <span class="setup-banner-icon">📱</span>
+            <div>
+              <strong>Connect your Android SIM phone to start calling</strong>
+              <div class="muted small">
+                1) Download APK &nbsp;→&nbsp; 2) Sign in with <code id="setup-banner-email">your email</code> &amp; set as Default Phone App &nbsp;→&nbsp; 3) Ready automatically!
+              </div>
+            </div>
+          </div>
+          <div class="setup-banner-actions">
+            <a href="/api/download/apk" class="btn btn-primary btn-xs" download="AutoKal-Caller-v1.0.2.apk">📱 Download APK</a>
+            <button id="btn-setup-open-devices" class="btn btn-outline btn-xs" type="button">Setup Guide</button>
+            <button id="btn-dismiss-setup" class="btn btn-ghost btn-xs" type="button" title="Dismiss">✕</button>
+          </div>
+        </div>
+
         <div class="dialer-split">
           <!-- Left: Leads Table & Filters -->
           <section class="leads-pane">
+            <!-- Caller/Admin Queue Header Strip -->
+            <div class="queue-strip">
+              <div id="queue-pills" class="queue-pills">
+                <button class="q-pill active" data-queue="to_call" type="button">📞 To Call <span id="q-cnt-to-call" class="q-cnt">0</span></button>
+                <button class="q-pill" data-queue="callbacks" type="button">⏰ Callbacks <span id="q-cnt-callbacks" class="q-cnt">0</span></button>
+                <button class="q-pill" data-queue="completed" type="button">✓ Done <span id="q-cnt-completed" class="q-cnt">0</span></button>
+                <button class="q-pill" data-queue="needs_fix" type="button">⚠ Fix Number <span id="q-cnt-fix" class="q-cnt">0</span></button>
+                <button class="q-pill" data-queue="" type="button">All <span id="q-cnt-all" class="q-cnt">0</span></button>
+              </div>
+              <div class="queue-strip-right">
+                <div id="admin-scope-pills" class="scope-pills hidden">
+                  <button class="scope-pill active" data-scope="" type="button">All Team</button>
+                  <button class="scope-pill" data-scope="mine" type="button">My Queue</button>
+                  <button class="scope-pill" data-scope="unassigned" type="button">Unassigned <span id="scope-cnt-unassigned" class="q-cnt warn">0</span></button>
+                </div>
+                <div id="caller-progress-wrap" class="caller-progress hidden">
+                  <span id="caller-progress-text" class="small muted">0 / 0 done</span>
+                  <div class="mini-track"><div id="caller-progress-fill" class="mini-fill" style="width:0%"></div></div>
+                </div>
+                <button id="btn-start-queue" class="btn btn-call btn-xs" style="grid-column:auto;padding:5px 11px;font-size:12px" type="button" title="Turn on Auto-Call and dial the first lead in your queue">⚡ Start Calling</button>
+              </div>
+            </div>
+
             <!-- Action Toolbar -->
             <div class="toolbar">
               <div class="search-wrap">
                 <input id="filter-search" type="search" placeholder="Search name, number, school, comment…" />
               </div>
               <div class="toolbar-actions">
+                <button id="btn-toggle-filters" class="btn btn-ghost btn-sm" type="button" title="Show or hide extra filters">⚙ Filters</button>
                 <button id="btn-add-lead" class="btn btn-primary btn-sm" type="button">+ Add Lead</button>
-                <button id="btn-import-csv" class="btn btn-outline btn-sm" type="button">⬆ Import CSV / Excel</button>
-                <button id="btn-import-demo" class="btn btn-ghost btn-sm" type="button" title="Import Demo csv.csv from workspace">★ Demo CSV</button>
-                <button id="btn-export-csv" class="btn btn-ghost btn-sm" type="button">⬇ Export CSV</button>
+                <button id="btn-import-csv" class="btn btn-outline btn-sm hidden" type="button">⬆ Import Sheet</button>
+                <button id="btn-quick-assign-tab" class="btn btn-outline btn-sm hidden" type="button">📋 Assign Calls</button>
+                <button id="btn-import-demo" class="btn btn-ghost btn-sm hidden" type="button" title="Import Demo csv.csv from workspace">★ Demo CSV</button>
+                <button id="btn-export-csv" class="btn btn-ghost btn-sm hidden" type="button">⬇ Export</button>
                 <button id="btn-refresh" class="btn btn-ghost btn-sm" type="button" title="Refresh">↻</button>
               </div>
             </div>
 
-            <!-- Facet Filters -->
-            <div class="filters-bar">
-              <select id="filter-coaching" class="filter-select"><option value="">All Coaching Centers</option></select>
+            <!-- Facet Filters (collapsible for clean workspace) -->
+            <div id="filters-bar" class="filters-bar">
+              <select id="filter-campaign" class="filter-select"><option value="">All Sheets / Batches</option></select>
               <select id="filter-school" class="filter-select"><option value="">All Schools</option></select>
               <select id="filter-grade" class="filter-select"><option value="">All Grades</option></select>
+              <select id="filter-coaching" class="filter-select"><option value="">All Coaching Centers</option></select>
               <select id="filter-group" class="filter-select"><option value="">All Groups</option></select>
               <select id="filter-num-status" class="filter-select">
                 <option value="">All Number Status</option>
@@ -208,7 +257,8 @@
               </select>
               <select id="filter-assignee" class="filter-select hidden">
                 <option value="">All Callers</option>
-                <option value="unassigned">Unassigned</option>
+                <option value="mine">Assigned to Me</option>
+                <option value="unassigned">Unassigned Pool</option>
               </select>
               <label class="check-pill">
                 <input id="filter-dupes" type="checkbox" /> Duplicates
@@ -220,8 +270,8 @@
             <div id="bulk-bar" class="bulk-bar hidden">
               <span><strong id="bulk-count">0</strong> leads selected</span>
               <div class="bulk-actions">
-                <button id="btn-bulk-assign" class="btn btn-sm btn-outline hidden" type="button">Assign to Caller / Split</button>
-                <button id="btn-bulk-delete" class="btn btn-sm btn-danger" type="button">Delete Selected</button>
+                <button id="btn-bulk-assign" class="btn btn-sm btn-primary hidden" type="button">📋 Assign / Split Selected</button>
+                <button id="btn-bulk-delete" class="btn btn-sm btn-danger hidden" type="button">Delete Selected</button>
                 <button id="btn-bulk-clear" class="btn btn-xs btn-ghost" type="button">Cancel</button>
               </div>
             </div>
@@ -235,6 +285,7 @@
                     <th class="col-sl">SL</th>
                     <th>Lead &amp; Info</th>
                     <th>Number</th>
+                    <th id="th-assignee" class="hidden">Assigned To</th>
                     <th>Num Status</th>
                     <th>Call Status</th>
                     <th class="col-num">Att.</th>
@@ -243,7 +294,7 @@
                   </tr>
                 </thead>
                 <tbody id="leads-tbody">
-                  <tr><td colspan="9" class="empty-cell">Loading leads…</td></tr>
+                  <tr><td colspan="10" class="empty-cell">Loading leads…</td></tr>
                 </tbody>
               </table>
             </div>
@@ -357,6 +408,13 @@
                   </div>
                 </div>
 
+                <div id="edit-assignee-wrap" class="field hidden">
+                  <label>Assigned Caller</label>
+                  <select id="edit-assignee">
+                    <option value="">Unassigned Pool</option>
+                  </select>
+                </div>
+
                 <div class="field">
                   <label>Follow-Up Reminder</label>
                   <div class="followup-row">
@@ -388,6 +446,132 @@
               </div>
             </div>
           </aside>
+        </div>
+      </main>
+
+      <!-- View 1B: Smart Call Assignment Hub (Admin Only) -->
+      <main id="view-assign" class="view">
+        <div class="page-header">
+          <div>
+            <h2>Smart Call Assignment</h2>
+            <p class="muted">Distribute numbers to callers in seconds — each caller sees <strong>only</strong> the leads assigned to them.</p>
+          </div>
+          <div style="display:flex;gap:8px">
+            <button id="btn-assign-import" class="btn btn-outline btn-sm" type="button">⬆ Import New Sheet</button>
+            <button id="btn-refresh-assign" class="btn btn-outline btn-sm" type="button">↻ Refresh</button>
+          </div>
+        </div>
+
+        <div id="assign-kpi-grid" class="kpi-grid"></div>
+
+        <div class="assign-grid">
+          <!-- Left: 2-Step Distribution Builder -->
+          <section class="panel assign-builder">
+            <h3>1. Pick Leads to Assign</h3>
+            <div class="scope-pills" id="assign-source-pills" style="margin-bottom:10px">
+              <button class="scope-pill active" data-asrc="unassigned" type="button">Unassigned Pool</button>
+              <button class="scope-pill" data-asrc="all" type="button">All Leads</button>
+              <button class="scope-pill" data-asrc="caller" type="button">Move From Caller</button>
+            </div>
+
+            <div id="assign-from-caller-wrap" class="field hidden" style="margin-bottom:10px">
+              <label>Take Leads From</label>
+              <select id="assign-from-caller"></select>
+            </div>
+
+            <div class="form-row" style="margin-bottom:10px">
+              <div class="field">
+                <label>Sheet / Campaign</label>
+                <select id="assign-filter-campaign"><option value="">All Sheets / Campaigns</option></select>
+              </div>
+              <div class="field">
+                <label>School</label>
+                <select id="assign-filter-school"><option value="">All Schools</option></select>
+              </div>
+            </div>
+
+            <div class="form-row" style="margin-bottom:10px">
+              <div class="field">
+                <label>Grade</label>
+                <select id="assign-filter-grade"><option value="">All Grades</option></select>
+              </div>
+              <div class="field">
+                <label>Coaching Center</label>
+                <select id="assign-filter-coaching"><option value="">All Coaching Centers</option></select>
+              </div>
+            </div>
+
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+              <label class="check-pill"><input id="assign-valid-only" type="checkbox" checked /> Valid numbers only</label>
+              <label class="check-pill"><input id="assign-pending-only" type="checkbox" checked /> Uncalled / To-Call only</label>
+            </div>
+
+            <div class="match-banner">
+              <div>
+                <span id="assign-match-count" class="match-big">0</span>
+                <span class="muted"> matching leads ready to assign</span>
+              </div>
+              <button id="btn-assign-reset-filters" class="btn btn-ghost btn-xs" type="button">Reset Filters</button>
+            </div>
+
+            <h3 style="margin-top:18px">2. Choose How to Assign</h3>
+            <div class="mode-tabs" id="assign-hub-modes">
+              <button class="mode-tab active" data-amode="even_split" type="button">⚖ Even Split</button>
+              <button class="mode-tab" data-amode="quotas" type="button">🎯 Custom Count</button>
+              <button class="mode-tab" data-amode="single" type="button">👤 One Caller</button>
+            </div>
+
+            <!-- Mode A: Even Split -->
+            <div id="amode-even" class="amode-pane">
+              <div class="field" style="margin-bottom:10px">
+                <label>Optional Limit (leave blank to split all matching leads)</label>
+                <input id="assign-even-max" type="number" min="1" placeholder="All matching leads" />
+              </div>
+              <div class="field">
+                <label>Select Callers to Split Across <span id="assign-even-preview" class="inline-preview" style="color:var(--green)"></span></label>
+                <div id="assign-even-callers" class="caller-pick-list"></div>
+              </div>
+              <button id="btn-run-even" class="btn btn-primary btn-lg btn-block" style="margin-top:12px" type="button">⚖ Distribute Evenly</button>
+            </div>
+
+            <!-- Mode B: Custom Quotas -->
+            <div id="amode-quotas" class="amode-pane hidden">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+                <span id="assign-quota-summary" class="small muted">0 allocated</span>
+                <div style="display:flex;gap:6px">
+                  <button id="btn-quota-fill-even" class="btn btn-outline btn-xs" type="button">Fill Evenly</button>
+                  <button id="btn-quota-clear" class="btn btn-ghost btn-xs" type="button">Clear</button>
+                </div>
+              </div>
+              <div id="assign-quota-list" class="caller-pick-list"></div>
+              <button id="btn-run-quotas" class="btn btn-primary btn-lg btn-block" style="margin-top:12px" type="button">🎯 Assign Custom Quotas</button>
+            </div>
+
+            <!-- Mode C: Single Caller -->
+            <div id="amode-single" class="amode-pane hidden">
+              <div class="form-row" style="margin-bottom:10px">
+                <div class="field">
+                  <label>Assign To</label>
+                  <select id="assign-hub-single-caller"></select>
+                </div>
+                <div class="field">
+                  <label>How Many? (blank = all)</label>
+                  <input id="assign-single-max" type="number" min="1" placeholder="All matching" />
+                </div>
+              </div>
+              <button id="btn-run-single" class="btn btn-primary btn-lg btn-block" style="margin-top:8px" type="button">👤 Assign to Caller</button>
+            </div>
+          </section>
+
+          <!-- Right: Live Caller Workload Cards -->
+          <section class="panel">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px">
+              <h3 style="margin:0">Team Calling Queues</h3>
+              <button id="btn-assign-add-member" class="btn btn-outline btn-xs" type="button">+ Add Caller</button>
+            </div>
+            <p class="muted small" style="margin-top:0">Live view of each caller's assigned numbers, phone status, and quick transfer controls.</p>
+            <div id="assign-workload-list" class="workload-list"></div>
+          </section>
         </div>
       </main>
 
@@ -433,8 +617,8 @@
       <main id="view-team" class="view">
         <div class="page-header">
           <div>
-            <h2>Team &amp; Paired Android SIM Devices</h2>
-            <p class="muted">Manage caller accounts, lead assignment roles, and connected Android caller phones.</p>
+            <h2 id="team-view-title">Team &amp; Paired Android SIM Devices</h2>
+            <p id="team-view-subtitle" class="muted">Manage caller accounts, lead assignment roles, and connected Android caller phones.</p>
           </div>
           <button id="btn-refresh-team" class="btn btn-outline btn-sm" type="button">↻ Refresh</button>
         </div>
@@ -444,10 +628,14 @@
               <h3 style="margin:0">Connected Android Caller Phones</h3>
               <a href="/api/download/apk" class="btn btn-primary btn-xs" download="AutoKal-Caller-v1.0.2.apk">📱 Download Android APK (v1.0.2)</a>
             </div>
-            <p class="muted small">Download &amp; install <strong>AutoKal Caller v1.0.2 APK</strong> on your SIM phone, sign in with the same email &amp; password, and enable <em>Default Phone App</em> for outbound calling, incoming <strong>Call-Back Detection</strong>, remote <strong>Answer / Decline</strong>, End Call, Mute, Speaker &amp; Dual-SIM control.</p>
+            <div class="setup-steps">
+              <div class="setup-step"><span>1</span><div><strong>Install APK on SIM phone</strong><div class="muted small">Download v1.0.2 above and allow installation.</div></div></div>
+              <div class="setup-step"><span>2</span><div><strong>Sign in with same email</strong><div class="muted small">Use the exact same email &amp; password you use here.</div></div></div>
+              <div class="setup-step"><span>3</span><div><strong>Set as Default Phone App</strong><div class="muted small">Enables Auto-Call, End Call, Speaker, Dual-SIM &amp; Call-Back Answer.</div></div></div>
+            </div>
             <div id="devices-list" class="stack-list"></div>
           </div>
-          <div class="panel">
+          <div id="team-members-panel" class="panel">
             <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
               <h3 style="margin:0">Team Members</h3>
               <button id="btn-add-member" class="btn btn-primary btn-xs hidden" type="button">+ Add Team Member</button>
@@ -523,6 +711,18 @@
         <div class="field">
           <label>Spreadsheet File (.csv, .xls, .xlsx — multi-sheet supported)</label>
           <input id="csv-file-input" type="file" accept=".csv,.xls,.xlsx,.xlsm,text/csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required />
+        </div>
+        <div id="csv-assign-wrap" class="field hidden">
+          <label>After Import — Assign Leads</label>
+          <select id="csv-assign-mode">
+            <option value="unassigned">Leave Unassigned (assign later in Assign Calls tab)</option>
+            <option value="even_split">Split evenly across all active callers automatically</option>
+            <option value="single">Assign all to one specific caller</option>
+          </select>
+        </div>
+        <div id="csv-assign-caller-wrap" class="field hidden">
+          <label>Target Caller</label>
+          <select id="csv-assign-caller"></select>
         </div>
         <label class="check-pill" style="width:fit-content">
           <input id="csv-only-core" type="checkbox" checked />
@@ -633,16 +833,53 @@
         <div class="field">
           <label>Role</label>
           <select name="role">
-            <option value="caller" selected>Caller (sees assigned &amp; unassigned leads, own phone)</option>
+            <option value="caller" selected>Caller (sees ONLY numbers assigned to them, own phone)</option>
             <option value="admin">Admin (full team, assignments &amp; analytics access)</option>
           </select>
         </div>
+        <div id="member-created-box" class="alert-success hidden" style="display:flex;flex-direction:column;gap:8px">
+          <div id="member-created-text"></div>
+          <button id="btn-copy-member-invite" class="btn btn-outline btn-xs" type="button">📋 Copy Login &amp; APK Setup Message</button>
+        </div>
         <p class="muted small">Share these login details with your teammate — they sign in on both the browser/PC and their own Android AutoKal app to call concurrently with their own SIM.</p>
         <div class="modal-foot">
-          <button class="btn btn-ghost" data-close-modal type="button">Cancel</button>
+          <button class="btn btn-ghost" data-close-modal type="button">Close</button>
           <button id="btn-submit-member" class="btn btn-primary" type="submit">Create &amp; Add to Team</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Modal: Transfer / Reclaim Caller Pending Leads (Admin) -->
+  <div id="modal-reclaim" class="modal-backdrop hidden">
+    <div class="modal-card" style="max-width:440px">
+      <div class="modal-head">
+        <h3 id="reclaim-title">Transfer Pending Leads</h3>
+        <button class="modal-close" data-close-modal type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="reclaim-desc" class="muted small" style="margin:0"></p>
+        <div class="field">
+          <label>Action</label>
+          <select id="reclaim-action">
+            <option value="transfer">Transfer to another caller</option>
+            <option value="split_team">Split evenly among other active callers</option>
+            <option value="unassign">Return back to Unassigned Pool</option>
+          </select>
+        </div>
+        <div id="reclaim-target-wrap" class="field">
+          <label>Target Caller</label>
+          <select id="reclaim-target-select"></select>
+        </div>
+        <label class="check-pill" style="width:fit-content">
+          <input id="reclaim-only-pending" type="checkbox" checked />
+          Only move uncalled / pending leads (keep completed history)
+        </label>
+        <div class="modal-foot">
+          <button class="btn btn-ghost" data-close-modal type="button">Cancel</button>
+          <button id="btn-confirm-reclaim" class="btn btn-primary" type="button">Move Leads</button>
+        </div>
+      </div>
     </div>
   </div>
 
