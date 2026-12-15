@@ -109,12 +109,31 @@ def test_fastapi_routes_and_auth_guards():
 
 
 def test_queue_and_assignment_filter_builders():
-    from backend.main import _build_assignment_filter_params, _build_lead_filter_params
+    from backend.main import (
+        COMPLETED_STATUSES,
+        TO_CALL_STATUSES,
+        _build_assignment_filter_params,
+        _build_lead_filter_params,
+    )
     from backend.schemas import AssignmentFilter
+
+    assert set(TO_CALL_STATUSES) == {"Pending", "Switched Off", "Callback", "Calling"}
+    assert {"No Answer", "Busy", "Interested", "Admitted", "Not Interested", "Wrong Number", "Completed"}.issubset(
+        set(COMPLETED_STATUSES)
+    )
 
     p_to_call = dict(_build_lead_filter_params(queue_filter="to_call"))
     assert p_to_call["number_status"] == "eq.Valid"
     assert "Pending" in p_to_call["call_status"]
+    assert "Switched Off" in p_to_call["call_status"]
+    assert "Callback" in p_to_call["call_status"]
+    assert "No Answer" not in p_to_call["call_status"]
+    assert "Busy" not in p_to_call["call_status"]
+
+    p_done = dict(_build_lead_filter_params(queue_filter="completed"))
+    assert "No Answer" in p_done["call_status"]
+    assert "Busy" in p_done["call_status"]
+    assert "Switched Off" not in p_done["call_status"]
 
     # Combining callbacks + search uses PostgREST and=(...) cleanly without key collision
     p_combo = _build_lead_filter_params(queue_filter="callbacks", search="Rahim")

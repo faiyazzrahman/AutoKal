@@ -2377,10 +2377,20 @@
     // Keyboard shortcuts
     document.addEventListener("keydown", (e) => {
       if ($("app-shell").classList.contains("hidden")) return;
-      const inInput = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName);
+      const activeEl = document.activeElement;
+      const inInput = ["INPUT", "TEXTAREA", "SELECT"].includes(activeEl?.tagName) || Boolean(activeEl?.isContentEditable);
+      const modalOpen = Boolean(document.querySelector(".modal-backdrop:not(.hidden)"));
+      const dialerActive = $("view-dialer").classList.contains("active");
+
       if (e.key === "F2") {
         e.preventDefault();
         dialSelectedLead();
+      } else if ((e.code === "Space" || e.key === " ") && !inInput && !modalOpen && dialerActive && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        e.preventDefault();
+        if (activeEl?.tagName === "BUTTON") activeEl.blur();
+        if (!state.activeCall) {
+          dialSelectedLead();
+        }
       } else if (e.key === "Escape") {
         if (state.activeCall) {
           e.preventDefault();
