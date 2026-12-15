@@ -44,6 +44,8 @@
     ws: null,
     wsReconnectTimer: null,
     httpSyncTimer: null,
+    refreshPromise: null,
+    refreshTimer: null,
     activeDisposition: "Pending",
   };
 
@@ -99,21 +101,78 @@
     return { text: "Invalid format", cls: "badge-invalid" };
   }
 
+  function parseJwtExpMs(token) {
+    try {
+      const part = String(token || "").split(".")[1];
+      if (!part) return 0;
+      const b64 = part.replace(/-/g, "+").replace(/_/g, "/");
+      const pad = "=".repeat((4 - (b64.length % 4)) % 4);
+      const payload = JSON.parse(atob(b64 + pad));
+      return payload && typeof payload.exp === "number" ? payload.exp * 1000 : 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  function isTokenFresh(token, bufferMs = 8 * 60 * 1000) {
+    const expMs = parseJwtExpMs(token);
+    return expMs > 0 && expMs - Date.now() > bufferMs;
+  }
+
+  function scheduleProactiveRefresh() {
+    if (state.refreshTimer) {
+      clearTimeout(state.refreshTimer);
+      state.refreshTimer = null;
+    }
+    if (!state.token || !state.refreshToken) return;
+    const expMs = parseJwtExpMs(state.token);
+    // Refresh 10 minutes before JWT expiry (minimum 30s delay, fallback 40m if exp missing)
+    const delayMs = expMs > 0
+      ? Math.max(30 * 1000, Math.min(45 * 60 * 1000, expMs - Date.now() - 10 * 60 * 1000))
+      : 40 * 60 * 1000;
+    state.refreshTimer = setTimeout(async () => {
+      if (!state.refreshToken) return;
+      const status = await tryRefreshSession(state.token, true);
+      if (status === "ok" || status === "transient") {
+        // Retry in 60s if network was briefly unavailable; otherwise scheduled by saveSession
+        if (status === "transient") {
+          state.refreshTimer = setTimeout(() => tryRefreshSession(state.token, true), 60 * 1000);
+        }
+      }
+    }, delayMs);
+  }
+
   async function api(path, options = {}, retryRefresh = true) {
+    // Sync latest token from localStorage in case another tab refreshed it
+    const storedTok = localStorage.getItem("autokal_token") || "";
+    if (storedTok && storedTok !== state.token) {
+      state.token = storedTok;
+      state.refreshToken = localStorage.getItem("autokal_refresh") || state.refreshToken;
+    }
+
+    // Proactively refresh before sending if token expires in < 2 minutes
+    if (retryRefresh && state.token && state.refreshToken && !isTokenFresh(state.token, 2 * 60 * 1000)) {
+      await tryRefreshSession(state.token, false);
+    }
+
+    const usedToken = state.token;
     const headers = Object.assign({}, options.headers || {});
-    if (state.token && !headers.Authorization) {
-      headers.Authorization = `Bearer ${state.token}`;
+    if (usedToken && !headers.Authorization) {
+      headers.Authorization = `Bearer ${usedToken}`;
     }
     if (options.body && !(options.body instanceof FormData) && !headers["Content-Type"]) {
       headers["Content-Type"] = "application/json";
     }
     const resp = await fetch(path, { ...options, headers });
-    if (resp.status === 401 && retryRefresh && state.refreshToken) {
-      const refreshed = await tryRefreshSession();
-      if (refreshed) return api(path, options, false);
-      clearSession();
-      showAuth();
-      throw new Error("Session expired. Please sign in again.");
+    if (resp.status === 401 && retryRefresh && (state.refreshToken || localStorage.getItem("autokal_refresh"))) {
+      const status = await tryRefreshSession(usedToken, false);
+      if (status === "ok") return api(path, options, false);
+      if (status === "invalid") {
+        clearSession();
+        showAuth();
+        throw new Error("Session signed out. Please sign in again.");
+      }
+      throw new Error("Connection issue while refreshing session. Retrying…");
     }
     if (!resp.ok) {
       let detail = `HTTP ${resp.status}`;
@@ -128,29 +187,78 @@
     return resp.text();
   }
 
-  async function tryRefreshSession() {
+  async function _doRefreshUnderLock(failedToken, forceRefresh) {
+    // Re-read localStorage inside lock: another tab or concurrent call may already have rotated tokens!
+    const latestToken = localStorage.getItem("autokal_token") || state.token;
+    const latestRefresh = localStorage.getItem("autokal_refresh") || state.refreshToken;
+    if (!latestRefresh) return "invalid";
+
+    if (!forceRefresh && latestToken && latestToken !== failedToken && isTokenFresh(latestToken, 2 * 60 * 1000)) {
+      state.token = latestToken;
+      state.refreshToken = latestRefresh;
+      scheduleProactiveRefresh();
+      return "ok";
+    }
+    if (forceRefresh && latestToken && isTokenFresh(latestToken, 12 * 60 * 1000)) {
+      state.token = latestToken;
+      state.refreshToken = latestRefresh;
+      scheduleProactiveRefresh();
+      return "ok";
+    }
+
     try {
       const resp = await fetch("/api/auth/refresh", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ refresh_token: state.refreshToken }),
+        body: JSON.stringify({ refresh_token: latestRefresh }),
       });
-      if (!resp.ok) return false;
-      const data = await resp.json();
-      saveSession(data.access_token, data.refresh_token, data.user, data.profile);
-      return true;
+      if (resp.ok) {
+        const data = await resp.json();
+        saveSession(data.access_token, data.refresh_token || latestRefresh, data.user, data.profile);
+        return "ok";
+      }
+      // Re-check localStorage in case another tab rotated while our request was in flight
+      const afterToken = localStorage.getItem("autokal_token") || "";
+      if (afterToken && afterToken !== latestToken && isTokenFresh(afterToken, 2 * 60 * 1000)) {
+        state.token = afterToken;
+        state.refreshToken = localStorage.getItem("autokal_refresh") || latestRefresh;
+        scheduleProactiveRefresh();
+        return "ok";
+      }
+      if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
+        return "invalid";
+      }
+      return "transient";
     } catch (_) {
-      return false;
+      return "transient";
     }
+  }
+
+  async function tryRefreshSession(failedToken = "", forceRefresh = false) {
+    if (state.refreshPromise) return state.refreshPromise;
+    state.refreshPromise = (async () => {
+      try {
+        if (navigator.locks && typeof navigator.locks.request === "function") {
+          return await navigator.locks.request("autokal_auth_refresh", () =>
+            _doRefreshUnderLock(failedToken, forceRefresh)
+          );
+        }
+        return await _doRefreshUnderLock(failedToken, forceRefresh);
+      } finally {
+        state.refreshPromise = null;
+      }
+    })();
+    return state.refreshPromise;
   }
 
   function saveSession(token, refresh, user, profile) {
     state.token = token || "";
     state.refreshToken = refresh || "";
-    state.user = user || null;
-    state.profile = profile || null;
+    if (user) state.user = user;
+    if (profile) state.profile = profile;
     localStorage.setItem("autokal_token", state.token);
     localStorage.setItem("autokal_refresh", state.refreshToken);
+    scheduleProactiveRefresh();
   }
 
   function clearSession() {
@@ -160,6 +268,10 @@
     state.profile = null;
     localStorage.removeItem("autokal_token");
     localStorage.removeItem("autokal_refresh");
+    if (state.refreshTimer) {
+      clearTimeout(state.refreshTimer);
+      state.refreshTimer = null;
+    }
     if (state.ws) {
       try { state.ws.close(); } catch (_) {}
       state.ws = null;
@@ -287,10 +399,16 @@
       $("app-shell").classList.remove("hidden");
 
       await Promise.all([loadTeam(), loadFilters(), loadDevices(), loadQueueCounts(), loadLeads()]);
+      scheduleProactiveRefresh();
       connectWebSocket();
     } catch (err) {
-      clearSession();
-      showAuth();
+      // Only sign out if tokens were explicitly invalidated; keep session on transient network errors
+      if (!state.token && !state.refreshToken) {
+        showAuth();
+      } else {
+        toast("Reconnecting to server…", "warn");
+        setTimeout(() => { if (state.token || state.refreshToken) enterApp(); }, 4000);
+      }
     }
   }
 
@@ -353,7 +471,7 @@
       } catch (_) {}
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       if (!opened) {
         // WS unsupported on this host — seamlessly fall back to HTTP live sync
         startHttpSyncPolling();
@@ -362,8 +480,13 @@
       $("ws-indicator").className = "status-pill offline";
       $("ws-label").textContent = "Reconnecting…";
       clearTimeout(state.wsReconnectTimer);
-      if (state.token) {
-        state.wsReconnectTimer = setTimeout(connectWebSocket, 3000);
+      if (state.token || state.refreshToken) {
+        state.wsReconnectTimer = setTimeout(async () => {
+          if (ev.code === 4001 || !isTokenFresh(state.token, 2 * 60 * 1000)) {
+            await tryRefreshSession(state.token, false);
+          }
+          if (state.token) connectWebSocket();
+        }, 3000);
       }
     };
   }
@@ -2410,8 +2533,37 @@
     });
   }
 
+  // Keep session seamlessly synced across browser tabs & after sleep/wake
+  window.addEventListener("storage", (e) => {
+    if (e.key === "autokal_token") {
+      const nextTok = e.newValue || "";
+      if (!nextTok && state.token) {
+        clearSession();
+        showAuth();
+      } else if (nextTok && nextTok !== state.token) {
+        state.token = nextTok;
+        state.refreshToken = localStorage.getItem("autokal_refresh") || state.refreshToken;
+        scheduleProactiveRefresh();
+      }
+    } else if (e.key === "autokal_refresh" && e.newValue) {
+      state.refreshToken = e.newValue;
+    }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && state.refreshToken && !isTokenFresh(state.token, 10 * 60 * 1000)) {
+      tryRefreshSession(state.token, true);
+    }
+  });
+
+  window.addEventListener("online", () => {
+    if (state.refreshToken && !isTokenFresh(state.token, 10 * 60 * 1000)) {
+      tryRefreshSession(state.token, true);
+    }
+  });
+
   // Boot
   initEvents();
-  if (state.token) enterApp();
+  if (state.token || state.refreshToken) enterApp();
   else showAuth();
 })();
