@@ -1153,7 +1153,8 @@
       tbody.innerHTML = `<tr><td colspan="${colSpan}" class="empty-cell">${emptyMsg}</td></tr>`;
     } else {
       tbody.innerHTML = state.leads
-        .map((lead) => {
+        .map((lead, idx) => {
+          const serialNo = state.page * PAGE_SIZE + idx + 1;
           const isSel = lead.id === state.selectedLeadId;
           const isChecked = state.checkedIds.has(lead.id);
           const isCalling = state.activeCall?.lead_id === lead.id;
@@ -1168,7 +1169,7 @@
               <td class="col-check" onclick="event.stopPropagation()">
                 <input type="checkbox" class="row-check" data-id="${lead.id}" ${isChecked ? "checked" : ""} />
               </td>
-              <td class="col-sl">${lead.sl ?? lead.id}</td>
+              <td class="col-sl">${serialNo}</td>
               <td>
                 <div class="lead-name">${escapeHtml(lead.name || "(No Name)")}</div>
                 <div class="lead-sub">${escapeHtml(sub)}</div>
