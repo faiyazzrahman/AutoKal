@@ -398,30 +398,90 @@ def parse_spreadsheet_leads(
     return leads, sheets_processed
 
 
+def _lead_to_export_row(lead: dict[str, Any]) -> list[Any]:
+    return [
+        lead.get("coaching_center") or "",
+        lead.get("school") or "",
+        lead.get("grade") or "",
+        lead.get("group_name") or "",
+        lead.get("source_file") or "",
+        "" if lead.get("source_row") is None else lead.get("source_row"),
+        "" if lead.get("sl") is None else lead.get("sl"),
+        lead.get("name") or "",
+        lead.get("number_raw") or "",
+        lead.get("number") or "",
+        lead.get("number_status") or "",
+        "Yes" if lead.get("duplicate_number") else "No",
+        lead.get("comment") or "",
+        lead.get("contact_type") or "",
+        lead.get("call_status") or "Pending",
+        lead.get("attempts") or 0,
+    ]
+
+
 def export_leads_to_csv(leads: list[dict[str, Any]]) -> str:
     """Serialize lead records back to the exact Demo csv.csv column structure."""
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
     writer.writerow(CSV_EXPORT_HEADERS)
     for lead in leads:
-        writer.writerow(
-            [
-                lead.get("coaching_center") or "",
-                lead.get("school") or "",
-                lead.get("grade") or "",
-                lead.get("group_name") or "",
-                lead.get("source_file") or "",
-                "" if lead.get("source_row") is None else lead.get("source_row"),
-                "" if lead.get("sl") is None else lead.get("sl"),
-                lead.get("name") or "",
-                lead.get("number_raw") or "",
-                lead.get("number") or "",
-                lead.get("number_status") or "",
-                "Yes" if lead.get("duplicate_number") else "No",
-                lead.get("comment") or "",
-                lead.get("contact_type") or "",
-                lead.get("call_status") or "Pending",
-                lead.get("attempts") or 0,
-            ]
-        )
+        writer.writerow(_lead_to_export_row(lead))
+    return buf.getvalue()
+
+
+def export_leads_to_xls(leads: list[dict[str, Any]], sheet_name: str = "Leads") -> bytes:
+    """Serialize lead records into a binary Excel 97-2003 (.xls) workbook.
+
+    Phone number columns are formatted as text ('@') so leading zeros (e.g. 01XXXXXXXXX)
+    are always preserved when opened in Excel or LibreOffice.
+    """
+    import xlwt
+
+    wb = xlwt.Workbook(encoding="utf-8")
+    safe_sheet = re.sub(r"[\[\]:*?/\\]", "_", (sheet_name or "Leads").strip())[:31] or "Leads"
+    ws = wb.add_sheet(safe_sheet)
+
+    header_style = xlwt.easyxf(
+        "font: bold on, color black;"
+        "pattern: pattern solid, fore_colour gray25;"
+        "borders: bottom thin;"
+        "align: vert centre, horiz left;"
+    )
+    text_style = xlwt.easyxf("align: vert centre, horiz left;", num_format_str="@")
+    int_style = xlwt.easyxf("align: vert centre, horiz right;", num_format_str="0")
+
+    text_col_indices = {8, 9}  # Number Raw, Number
+    int_col_indices = {5, 6, 15}  # Source Row, SL, Attempts
+
+    col_widths = [len(h) for h in CSV_EXPORT_HEADERS]
+    for col_idx, header in enumerate(CSV_EXPORT_HEADERS):
+        ws.write(0, col_idx, header, header_style)
+
+    # Excel .xls supports up to 65,536 rows (row 0 is header -> max 65,535 data rows)
+    for row_idx, lead in enumerate(leads[:65535], start=1):
+        row_values = _lead_to_export_row(lead)
+        for col_idx, val in enumerate(row_values):
+            if col_idx in int_col_indices and isinstance(val, int):
+                ws.write(row_idx, col_idx, val, int_style)
+                display_len = len(str(val))
+            elif col_idx in text_col_indices:
+                text_val = str(val)[:32767]
+                ws.write(row_idx, col_idx, text_val, text_style)
+                display_len = len(text_val)
+            else:
+                text_val = str(val)[:32767]
+                ws.write(row_idx, col_idx, text_val)
+                display_len = len(text_val)
+            if display_len > col_widths[col_idx]:
+                col_widths[col_idx] = min(display_len, 42)
+
+    for col_idx, width in enumerate(col_widths):
+        # xlwt column width unit is 1/256th of the width of '0'
+        ws.col(col_idx).width = min((width + 3) * 256, 45 * 256)
+
+    ws.set_panes_frozen(True)
+    ws.set_horz_split_pos(1)
+
+    buf = io.BytesIO()
+    wb.save(buf)
     return buf.getvalue()

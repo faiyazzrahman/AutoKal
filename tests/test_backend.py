@@ -2,12 +2,15 @@
 from io import BytesIO
 from pathlib import Path
 import openpyxl
+import xlrd
 from fastapi.testclient import TestClient
 
 from backend.config import BASE_DIR
-from backend.main import app
+from backend.main import AuthContext, app, get_auth, sb
 from backend.phone_utils import (
+    CSV_EXPORT_HEADERS,
     export_leads_to_csv,
+    export_leads_to_xls,
     normalize_phone,
     parse_csv_leads,
     parse_spreadsheet_leads,
@@ -88,6 +91,8 @@ def test_fastapi_routes_and_auth_guards():
 
     # Auth guards must reject unauthenticated requests
     assert client.get("/api/leads").status_code == 401
+    assert client.get("/api/leads/export-csv").status_code == 401
+    assert client.get("/api/leads/export-xls").status_code == 401
     assert client.get("/api/leads/queue-counts").status_code == 401
     assert client.get("/api/devices").status_code == 401
     assert client.get("/api/analytics/summary").status_code == 401
@@ -100,8 +105,11 @@ def test_fastapi_routes_and_auth_guards():
     # Verify new Smart Assign UI & Queue controls are served
     assert "view-assign" in r_index.text
     assert "queue-pills" in r_index.text
+    assert "btn-export-xls" in r_index.text
+    assert "btn-bulk-export-xls" in r_index.text
     assert "/api/assignments/overview" in r_js.text
     assert "/api/assignments/distribute" in r_js.text
+    assert "/api/leads/export-xls" in r_js.text
 
     # Verify Vercel native FastAPI entrypoint imports cleanly
     from main import app as vercel_app
@@ -222,4 +230,100 @@ def test_multisheet_xlsx_and_core_only_blank_fields():
     # Verify Manual Input Needed row still classified accurately without matching Number Status column
     manual_rows = [l for l in csv_leads if l["number_status"] == "Manual Input Needed"]
     assert len(manual_rows) == 6
+
+
+def test_export_leads_to_xls_and_roundtrip():
+    demo_path = Path(BASE_DIR) / "Demo csv.csv"
+    csv_text = demo_path.read_text(encoding="utf-8-sig")
+    leads = parse_csv_leads(csv_text, default_source_file=demo_path.name)
+
+    xls_bytes = export_leads_to_xls(leads)
+    # OLE2 Compound Document header for genuine .xls (BIFF8) files
+    assert xls_bytes[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+    wb = xlrd.open_workbook(file_contents=xls_bytes)
+    assert wb.sheet_names() == ["Leads"]
+    sheet = wb.sheet_by_index(0)
+    assert sheet.nrows == 88  # 1 header + 87 leads
+    assert [sheet.cell_value(0, c) for c in range(sheet.ncols)] == CSV_EXPORT_HEADERS
+
+    # Phone number must be stored as text to preserve leading zero
+    assert sheet.cell_type(1, 9) == xlrd.XL_CELL_TEXT
+    assert sheet.cell_value(1, 7) == "Chad"
+    assert sheet.cell_value(1, 9) == "01824861730"
+
+    # Full round-trip back through parse_spreadsheet_leads (.xls path)
+    reparsed, sheets = parse_spreadsheet_leads(xls_bytes, "autokal_export.xls", only_core_fields=False)
+    assert sheets == ["Leads"]
+    assert len(reparsed) == 87
+    assert reparsed[0]["name"] == "Chad"
+    assert reparsed[0]["number"] == "01824861730"
+    assert reparsed[0]["number_status"] == "Valid"
+    assert reparsed[0]["school"] == "Police Smrity School"
+
+
+def test_export_xls_endpoint(monkeypatch):
+    sample_leads = [
+        {
+            "id": 10,
+            "coaching_center": "Diction Coaching",
+            "school": "Police Smrity School",
+            "grade": "SSC 27",
+            "group_name": "Science",
+            "source_file": "Demo csv.csv",
+            "source_row": 2,
+            "sl": 1,
+            "name": "Chad",
+            "number_raw": "+880 1824-861730",
+            "number": "01824861730",
+            "number_status": "Valid",
+            "duplicate_number": False,
+            "comment": "Interested in batch",
+            "contact_type": "Student",
+            "call_status": "Interested",
+            "attempts": 2,
+        }
+    ]
+    captured_params = {}
+
+    async def fake_select(token, table, params, with_count=False):
+        captured_params["table"] = table
+        captured_params["params"] = list(params) if isinstance(params, list) else params
+        return sample_leads, len(sample_leads)
+
+    monkeypatch.setattr(sb, "select", fake_select)
+    app.dependency_overrides[get_auth] = lambda: AuthContext(
+        token="test-token",
+        user_id="user-1",
+        email="admin@example.com",
+        profile={"id": "user-1", "role": "admin"},
+    )
+    try:
+        client = TestClient(app)
+
+        # Filtered export
+        resp = client.get("/api/leads/export-xls?school=Police+Smrity+School")
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("application/vnd.ms-excel")
+        assert "autokal_leads_export.xls" in resp.headers["content-disposition"]
+        assert resp.content[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+        wb = xlrd.open_workbook(file_contents=resp.content)
+        ws = wb.sheet_by_index(0)
+        assert ws.nrows == 2
+        assert ws.cell_value(1, 7) == "Chad"
+        assert ws.cell_value(1, 9) == "01824861730"
+        assert ("school", "eq.Police Smrity School") in captured_params["params"]
+
+        # Selected lead_ids export
+        resp_sel = client.get("/api/leads/export-xls?lead_ids=10,20")
+        assert resp_sel.status_code == 200
+        assert ("id", "in.(10,20)") in captured_params["params"]
+
+        # Invalid lead_ids rejected
+        resp_bad = client.get("/api/leads/export-xls?lead_ids=abc")
+        assert resp_bad.status_code == 400
+    finally:
+        app.dependency_overrides.pop(get_auth, None)
+
 

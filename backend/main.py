@@ -19,13 +19,14 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .config import BASE_DIR, settings
 from .phone_utils import (
     VALID_CALL_STATUSES,
     export_leads_to_csv,
+    export_leads_to_xls,
     normalize_phone,
     parse_csv_leads,
     parse_spreadsheet_leads,
@@ -1270,6 +1271,62 @@ async def export_csv(
             content="\ufeff" + csv_content,
             media_type="text/csv; charset=utf-8",
             headers={"Content-Disposition": 'attachment; filename="autokal_leads_export.csv"'},
+        )
+    except SupabaseAPIError as exc:
+        raise _handle_sb_error(exc)
+
+
+@app.get("/api/leads/export-xls")
+async def export_xls(
+    search: str = "",
+    coaching_center: str = "",
+    school: str = "",
+    grade: str = "",
+    group_name: str = "",
+    number_status: str = "",
+    call_status: str = "",
+    assigned_to: str = "",
+    campaign_id: int | None = None,
+    duplicates_only: bool = False,
+    followups_only: bool = False,
+    queue_filter: str = "",
+    lead_ids: str = "",
+    auth: AuthContext = Depends(get_auth),
+) -> Response:
+    effective_assigned = auth.user_id if assigned_to == "mine" else assigned_to
+    if lead_ids.strip():
+        parsed_ids = [tok.strip() for tok in lead_ids.split(",") if tok.strip().isdigit()]
+        if not parsed_ids:
+            raise HTTPException(status_code=400, detail="Invalid lead_ids parameter")
+        params: list[tuple[str, str]] = [
+            ("select", "*"),
+            ("id", f"in.({','.join(parsed_ids)})"),
+            ("order", "id.asc"),
+            ("limit", "10000"),
+        ]
+    else:
+        params = _build_lead_filter_params(
+            search=search,
+            coaching_center=coaching_center,
+            school=school,
+            grade=grade,
+            group_name=group_name,
+            number_status=number_status,
+            call_status=call_status,
+            assigned_to=effective_assigned,
+            campaign_id=campaign_id,
+            duplicates_only=duplicates_only,
+            followups_only=followups_only,
+            queue_filter=queue_filter,
+        )
+        params.extend([("order", "id.asc"), ("limit", "10000")])
+    try:
+        rows, _ = await sb.select(auth.token, "leads", params)
+        xls_bytes = export_leads_to_xls(rows)
+        return Response(
+            content=xls_bytes,
+            media_type="application/vnd.ms-excel",
+            headers={"Content-Disposition": 'attachment; filename="autokal_leads_export.xls"'},
         )
     except SupabaseAPIError as exc:
         raise _handle_sb_error(exc)

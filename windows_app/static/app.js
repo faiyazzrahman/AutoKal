@@ -155,15 +155,16 @@
       await tryRefreshSession(state.token, false);
     }
 
+    const { responseType, ...fetchOptions } = options;
     const usedToken = state.token;
-    const headers = Object.assign({}, options.headers || {});
+    const headers = Object.assign({}, fetchOptions.headers || {});
     if (usedToken && !headers.Authorization) {
       headers.Authorization = `Bearer ${usedToken}`;
     }
-    if (options.body && !(options.body instanceof FormData) && !headers["Content-Type"]) {
+    if (fetchOptions.body && !(fetchOptions.body instanceof FormData) && !headers["Content-Type"]) {
       headers["Content-Type"] = "application/json";
     }
-    const resp = await fetch(path, { ...options, headers });
+    const resp = await fetch(path, { ...fetchOptions, headers });
     if (resp.status === 401 && retryRefresh && (state.refreshToken || localStorage.getItem("autokal_refresh"))) {
       const status = await tryRefreshSession(usedToken, false);
       if (status === "ok") return api(path, options, false);
@@ -182,6 +183,7 @@
       } catch (_) {}
       throw new Error(detail);
     }
+    if (responseType === "blob") return resp.blob();
     const ct = resp.headers.get("content-type") || "";
     if (ct.includes("application/json")) return resp.json();
     return resp.text();
@@ -377,8 +379,10 @@
       $("btn-import-csv").classList.toggle("hidden", !isAdmin);
       $("btn-quick-assign-tab").classList.toggle("hidden", !isAdmin);
       $("btn-export-csv").classList.toggle("hidden", !isAdmin);
+      $("btn-export-xls").classList.toggle("hidden", !isAdmin);
       $("btn-import-demo").classList.toggle("hidden", !(isAdmin && state.demoCsvAvailable));
       $("btn-bulk-assign").classList.toggle("hidden", !isAdmin);
+      $("btn-bulk-export-xls").classList.toggle("hidden", !isAdmin);
       $("btn-bulk-delete").classList.toggle("hidden", !isAdmin);
       $("csv-assign-wrap").classList.toggle("hidden", !isAdmin);
       if ($("btn-add-member")) $("btn-add-member").classList.toggle("hidden", !isAdmin);
@@ -1447,6 +1451,33 @@
     }
   }
 
+  async function exportXls(selectedOnly = false) {
+    try {
+      let params;
+      if (selectedOnly) {
+        const ids = Array.from(state.checkedIds);
+        if (!ids.length) {
+          toast("Select at least one lead to export", "warn");
+          return;
+        }
+        params = new URLSearchParams({ lead_ids: ids.join(",") });
+      } else {
+        params = currentFilterQuery();
+      }
+      const blob = await api(`/api/leads/export-xls?${params.toString()}`, { responseType: "blob" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      const suffix = selectedOnly ? "_selected" : "";
+      a.download = `autokal_export${suffix}_${new Date().toISOString().slice(0, 10)}.xls`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast(selectedOnly ? "Selected leads exported as XLS" : "XLS exported", "success");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
   // ── Bulk Actions & Team ─────────────────────────────────────────────────────
 
   async function bulkDelete() {
@@ -2227,6 +2258,7 @@
     };
     $("btn-bulk-delete").onclick = bulkDelete;
     $("btn-bulk-assign").onclick = openBulkAssignModal;
+    $("btn-bulk-export-xls").onclick = () => exportXls(true);
     $("assign-mode").onchange = (e) => {
       const rr = e.target.value === "round_robin";
       $("assign-single-wrap").classList.toggle("hidden", rr);
@@ -2450,6 +2482,7 @@
     $("btn-import-csv").onclick = () => $("modal-import-csv").classList.remove("hidden");
     $("btn-import-demo").onclick = importDemoCsv;
     $("btn-export-csv").onclick = exportCsv;
+    $("btn-export-xls").onclick = () => exportXls(false);
     $("form-add-lead").onsubmit = handleAddLead;
     $("form-import-csv").onsubmit = handleImportCsv;
     document.querySelectorAll("[data-close-modal]").forEach((b) => (b.onclick = closeModals));
