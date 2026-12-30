@@ -1059,7 +1059,7 @@
   function updateActiveFilterBadge() {
     const ids = [
       "filter-campaign", "filter-coaching", "filter-school", "filter-grade", "filter-group",
-      "filter-num-status", "filter-call-status",
+      "filter-num-status", "filter-call-status", "filter-prev-status",
     ];
     let count = 0;
     ids.forEach((id) => { if ($(id) && $(id).value) count++; });
@@ -1086,6 +1086,7 @@
       group_name: $("filter-group").value,
       number_status: $("filter-num-status").value,
       call_status: $("filter-call-status").value,
+      prev_status: (state.activePhaseId && $("filter-prev-status")) ? $("filter-prev-status").value : "",
       assigned_to: assigneeVal,
       queue_filter: state.queueFilter,
     };
@@ -1180,6 +1181,8 @@
         state.selectedLeadId = null;
         $("inspector-body").classList.add("hidden");
         $("inspector-empty").classList.remove("hidden");
+        if ($("inspector-prev-handoff")) $("inspector-prev-handoff").classList.add("hidden");
+        if ($("inspector-dnc-warning")) $("inspector-dnc-warning").classList.add("hidden");
         updateHudForLead(null);
       }
     } catch (err) {
@@ -1218,6 +1221,56 @@
           const assigneeCell = isAdmin
             ? `<td><span class="assignee-chip ${lead.assigned_to ? "" : "unassigned"}">${escapeHtml(getCallerName(lead.assigned_to))}</span></td>`
             : "";
+
+          // Build Status cell: show handed-on previous phase status + current phase status
+          const activePh = getActivePhaseObj();
+          const prevPhases = Array.isArray(lead.previous_phases) ? lead.previous_phases : [];
+          const allPhHist = Array.isArray(lead.phase_history) ? lead.phase_history : [];
+          let statusCellHtml = "";
+          if (activePh) {
+            const prevBadges = prevPhases
+              .filter((p) => (p.call_status && p.call_status !== "Pending") || p.comment || p.attempts > 0)
+              .map(
+                (p) =>
+                  `<span class="badge badge-prev-phase ${statusClass(p.call_status)}" title="${escapeHtml(p.phase_name)}: ${escapeHtml(p.call_status)}${p.comment ? " — " + escapeHtml(p.comment) : ""}">` +
+                  `<span class="phase-tag-inline">P${p.phase_number}</span>${escapeHtml(p.call_status)}</span>`
+              )
+              .join("");
+            const curBadge = `<span class="badge ${statusClass(lead.call_status)}"><span class="phase-tag-inline">P${activePh.phase_number}</span>${escapeHtml(lead.call_status)}</span>`;
+            statusCellHtml = `<div class="status-stack">${prevBadges}${curBadge}</div>`;
+          } else if (allPhHist.length > 1) {
+            const meaningful = allPhHist.filter((p, i) => i === allPhHist.length - 1 || (p.call_status && p.call_status !== "Pending") || p.comment);
+            statusCellHtml =
+              '<div class="status-stack">' +
+              meaningful
+                .map(
+                  (p, i) =>
+                    `<span class="badge ${i < meaningful.length - 1 ? "badge-prev-phase " : ""}${statusClass(p.call_status)}">` +
+                    `<span class="phase-tag-inline">P${p.phase_number}</span>${escapeHtml(p.call_status)}</span>`
+                )
+                .join("") +
+              "</div>";
+          } else {
+            statusCellHtml = `<span class="badge ${statusClass(lead.call_status)}">${escapeHtml(lead.call_status)}</span>`;
+          }
+
+          // Build Notes cell: show current phase note AND any handed-on previous phase notes
+          const prevNoteItems = (activePh ? prevPhases : allPhHist.filter((p) => p.comment && p.comment !== lead.comment))
+            .filter((p) => p.comment && p.comment.trim());
+          const curNote = (lead.comment || "").trim();
+          const fullNoteTooltip = [
+            ...prevNoteItems.map((p) => `P${p.phase_number}: ${p.comment}`),
+            curNote ? (activePh ? `P${activePh.phase_number}: ${curNote}` : curNote) : "",
+          ].filter(Boolean).join(" | ");
+          let notesCellHtml = '<div class="comment-preview">—</div>';
+          if (curNote || prevNoteItems.length) {
+            const curHtml = curNote ? `<div class="note-cur-line">${escapeHtml(curNote)}</div>` : "";
+            const prevHtml = prevNoteItems
+              .map((p) => `<div class="note-prev-line"><strong>P${p.phase_number}:</strong> ${escapeHtml(p.comment)}</div>`)
+              .join("");
+            notesCellHtml = `<div class="notes-cell-stack" title="${escapeHtml(fullNoteTooltip)}">${curHtml}${prevHtml}</div>`;
+          }
+
           return `
             <tr data-id="${lead.id}" class="${isSel ? "selected" : ""} ${isCalling ? "calling-row" : ""}">
               <td class="col-check">
@@ -1233,9 +1286,9 @@
                 ${phoneBadges}
               </td>
               ${assigneeCell}
-              <td><span class="badge ${statusClass(lead.call_status)}">${escapeHtml(lead.call_status)}</span></td>
+              <td>${statusCellHtml}</td>
               <td class="col-num"><span class="att-chip">${lead.attempts || 0}×</span></td>
-              <td><div class="comment-preview" title="${escapeHtml(lead.comment)}">${escapeHtml(lead.comment || "—")}</div></td>
+              <td>${notesCellHtml}</td>
               <td class="col-actions">
                 <button class="btn btn-xs ${canCall ? "btn-primary" : "btn-ghost"}" data-quick-call="${lead.id}" ${canCall ? "" : "disabled"} title="Call via Android SIM">📞</button>
                 ${isAdmin ? `<button class="btn btn-xs btn-ghost" data-quick-del="${lead.id}" title="Delete lead">🗑</button>` : ""}
@@ -1294,12 +1347,48 @@
     if (hint) {
       hint.textContent = ph ? `(saved to P${ph.phase_number})` : "";
     }
+    // Show Previous Phase Status filter whenever inside a phase with earlier phases
+    if ($("filter-prev-status")) {
+      const showPrevFilter = Boolean(ph && state.phases.some((p) => Number(p.id) !== Number(ph.id) && p.phase_number <= ph.phase_number));
+      $("filter-prev-status").classList.toggle("hidden", !showPrevFilter);
+      if (!showPrevFilter) $("filter-prev-status").value = "";
+    }
+  }
+
+  function renderPrevHandoffCard(prevList) {
+    const box = $("inspector-prev-handoff");
+    if (!box) return;
+    const meaningful = (prevList || []).filter(
+      (p) => (p.call_status && p.call_status !== "Pending") || (p.comment && p.comment.trim()) || (p.attempts || 0) > 0
+    );
+    if (!meaningful.length) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    box.classList.remove("hidden");
+    box.innerHTML =
+      '<div class="prev-handoff-title">Previous Phase Hand-Off</div>' +
+      meaningful
+        .map(
+          (p) => `
+            <div class="prev-handoff-row">
+              <div class="prev-handoff-row-head">
+                <strong>P${p.phase_number} • ${escapeHtml(p.phase_name)}</strong>
+                <span class="badge ${statusClass(p.call_status)}">${escapeHtml(p.call_status)}</span>
+              </div>
+              ${p.comment ? `<div class="prev-handoff-note">“${escapeHtml(p.comment)}”</div>` : ""}
+            </div>
+          `
+        )
+        .join("");
   }
 
   function populateInspector(lead) {
     $("inspector-empty").classList.add("hidden");
     $("inspector-body").classList.remove("hidden");
     renderActivePhaseScript();
+    renderPrevHandoffCard(lead.previous_phases || []);
 
     $("edit-name").value = lead.name || "";
     $("edit-contact-type").value = lead.contact_type || "";
@@ -1349,6 +1438,19 @@
         } else {
           dncBox.classList.add("hidden");
         }
+      }
+
+      // Update handed-on previous phase card at top of Inspector
+      const curPh = getActivePhaseObj();
+      if (curPh) {
+        const prior = journey.filter(
+          (j) =>
+            Number(j.phase_id) !== Number(curPh.id) &&
+            (j.phase_number < curPh.phase_number || (j.phase_number === curPh.phase_number && Number(j.phase_id) < Number(curPh.id)))
+        );
+        renderPrevHandoffCard(prior);
+      } else {
+        renderPrevHandoffCard([]);
       }
 
       if (!journey.length) {
@@ -2919,7 +3021,7 @@
     };
     [
       "filter-campaign", "filter-coaching", "filter-school", "filter-grade", "filter-group",
-      "filter-num-status", "filter-call-status", "filter-assignee", "filter-dupes",
+      "filter-num-status", "filter-call-status", "filter-prev-status", "filter-assignee", "filter-dupes",
     ].forEach((id) => {
       if (!$(id)) return;
       $(id).onchange = () => {
@@ -2938,7 +3040,7 @@
       $("filter-search").value = "";
       [
         "filter-campaign", "filter-coaching", "filter-school", "filter-grade", "filter-group",
-        "filter-num-status", "filter-call-status", "filter-assignee",
+        "filter-num-status", "filter-call-status", "filter-prev-status", "filter-assignee",
       ].forEach((id) => { if ($(id)) $(id).value = ""; });
       $("filter-dupes").checked = false;
       state.adminScope = "";

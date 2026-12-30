@@ -171,6 +171,77 @@ def _merge_phase_lead_row(pl: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
+async def _attach_phase_history_to_leads(
+    token: str,
+    leads: list[dict[str, Any]],
+    current_phase_id: int | None = None,
+) -> None:
+    """Attach phase_history (all phases) and previous_phases (prior phases) to each lead in-place."""
+    if not leads:
+        return
+    lead_ids = list({int(l["id"]) for l in leads if l.get("id") is not None})
+    if not lead_ids:
+        return
+
+    all_pl: list[dict[str, Any]] = []
+    for i in range(0, len(lead_ids), 150):
+        chunk = lead_ids[i : i + 150]
+        ids_csv = ",".join(str(x) for x in chunk)
+        part, _ = await sb.select(
+            token,
+            "phase_leads",
+            {
+                "lead_id": f"in.({ids_csv})",
+                "select": "id,phase_id,lead_id,call_status,attempts,comment,last_called_at,phase:call_phases(id,name,phase_number,color,status)",
+                "limit": "1000",
+            },
+        )
+        all_pl.extend(part)
+
+    by_lead: dict[int, list[dict[str, Any]]] = {}
+    current_phase_num: int | None = None
+    for r in all_pl:
+        ph = r.get("phase") or {}
+        pid = int(r["phase_id"])
+        pnum = int(ph.get("phase_number") or 1)
+        if current_phase_id is not None and pid == int(current_phase_id):
+            current_phase_num = pnum
+        entry = {
+            "phase_lead_id": r["id"],
+            "phase_id": pid,
+            "phase_number": pnum,
+            "phase_name": ph.get("name") or f"Phase {pnum}",
+            "color": ph.get("color") or "#4f46e5",
+            "phase_status": ph.get("status") or "active",
+            "call_status": r.get("call_status") or "Pending",
+            "attempts": int(r.get("attempts") or 0),
+            "comment": r.get("comment") or "",
+            "last_called_at": r.get("last_called_at"),
+        }
+        by_lead.setdefault(int(r["lead_id"]), []).append(entry)
+
+    for entries in by_lead.values():
+        entries.sort(key=lambda x: (x["phase_number"], x["phase_id"]))
+
+    for lead in leads:
+        lid = int(lead["id"])
+        hist = by_lead.get(lid, [])
+        lead["phase_history"] = hist
+        if current_phase_id is not None:
+            lead["previous_phases"] = [
+                h
+                for h in hist
+                if h["phase_id"] != int(current_phase_id)
+                and (
+                    current_phase_num is None
+                    or h["phase_number"] < current_phase_num
+                    or (h["phase_number"] == current_phase_num and h["phase_id"] < int(current_phase_id))
+                )
+            ]
+        else:
+            lead["previous_phases"] = []
+
+
 async def _query_phase_leads(
     token: str,
     *,
@@ -182,6 +253,7 @@ async def _query_phase_leads(
     group_name: str = "",
     number_status: str = "",
     call_status: str = "",
+    prev_status: str = "",
     assigned_to: str = "",
     campaign_id: int | None = None,
     duplicates_only: bool = False,
@@ -239,6 +311,16 @@ async def _query_phase_leads(
             if r.get("call_status") == "Callback" or r.get("next_followup_at")
         ]
 
+    # Attach previous phases before filtering if prev_status or search is active
+    if prev_status or search.strip():
+        await _attach_phase_history_to_leads(token, merged, current_phase_id=phase_id)
+
+    if prev_status:
+        merged = [
+            r for r in merged
+            if any(p.get("call_status") == prev_status for p in (r.get("previous_phases") or []))
+        ]
+
     if search.strip():
         q = search.strip().lower()
         merged = [
@@ -249,6 +331,7 @@ async def _query_phase_leads(
             or q in str(r.get("comment") or "").lower()
             or q in str(r.get("master_comment") or "").lower()
             or q in str(r.get("school") or "").lower()
+            or any(q in str(p.get("comment") or "").lower() for p in (r.get("previous_phases") or []))
         ]
 
     reverse = sort_dir.lower() == "desc"
@@ -925,6 +1008,31 @@ async def enroll_phase_leads(
                 if not rr_targets:
                     rr_targets = [p["id"] for p in profs if p.get("is_active", True)]
 
+        # Preserve existing master status/notes when enrolling into Phase 1 from master leads
+        target_ph_rows, _ = await sb.select(
+            auth.token,
+            "call_phases",
+            {"id": f"eq.{phase_id}", "select": "id,phase_number", "limit": "1"},
+        )
+        is_phase_one = bool(target_ph_rows and int(target_ph_rows[0].get("phase_number") or 1) == 1)
+        preserve_master = is_phase_one and body.source_phase_id is None
+        master_details: dict[int, dict[str, Any]] = {}
+        if preserve_master:
+            cand_ids = [c["lead_id"] for c in candidates]
+            for i in range(0, len(cand_ids), 150):
+                chunk = cand_ids[i : i + 150]
+                m_rows, _ = await sb.select(
+                    auth.token,
+                    "leads",
+                    {
+                        "id": f"in.({','.join(str(x) for x in chunk)})",
+                        "select": "id,call_status,attempts,comment,next_followup_at,last_called_at",
+                        "limit": "1000",
+                    },
+                )
+                for mr in m_rows:
+                    master_details[int(mr["id"])] = mr
+
         rows_to_insert: list[dict[str, Any]] = []
         for idx, c in enumerate(candidates):
             assignee: str | None = None
@@ -934,14 +1042,17 @@ async def enroll_phase_leads(
                 assignee = body.target_user_id or None
             elif body.assign_mode == "even_split" and rr_targets:
                 assignee = rr_targets[idx % len(rr_targets)]
+            md = master_details.get(c["lead_id"], {}) if preserve_master else {}
             rows_to_insert.append(
                 {
                     "phase_id": phase_id,
                     "lead_id": c["lead_id"],
                     "assigned_to": assignee,
-                    "call_status": "Pending",
-                    "attempts": 0,
-                    "comment": "",
+                    "call_status": md.get("call_status") or "Pending",
+                    "attempts": int(md.get("attempts") or 0),
+                    "comment": md.get("comment") or "",
+                    "next_followup_at": md.get("next_followup_at"),
+                    "last_called_at": md.get("last_called_at"),
                     "added_by": auth.user_id,
                 }
             )
@@ -1160,6 +1271,7 @@ async def list_leads(
     group_name: str = "",
     number_status: str = "",
     call_status: str = "",
+    prev_status: str = "",
     assigned_to: str = "",
     campaign_id: int | None = None,
     phase_id: int | None = None,
@@ -1202,6 +1314,7 @@ async def list_leads(
                 group_name=group_name,
                 number_status=number_status,
                 call_status=call_status,
+                prev_status=prev_status,
                 assigned_to=effective_assigned,
                 campaign_id=campaign_id,
                 duplicates_only=duplicates_only,
@@ -1211,6 +1324,8 @@ async def list_leads(
                 sort_dir=direction,
             )
             page_rows = merged[offset : offset + limit]
+            if page_rows and "phase_history" not in page_rows[0]:
+                await _attach_phase_history_to_leads(auth.token, page_rows, current_phase_id=phase_id)
             return {
                 "leads": page_rows,
                 "total": len(merged),
@@ -1244,6 +1359,7 @@ async def list_leads(
     )
     try:
         rows, total = await sb.select(auth.token, "leads", params, with_count=True)
+        await _attach_phase_history_to_leads(auth.token, rows, current_phase_id=None)
         return {
             "leads": rows,
             "total": total if total is not None else len(rows),
@@ -1294,6 +1410,7 @@ async def create_lead(body: LeadCreate, auth: AuthContext = Depends(get_auth)) -
     }
     try:
         inserted = await sb.insert(auth.token, "leads", row)
+        created_lead = inserted[0]
         if is_duplicate and normalized:
             await sb.update(
                 auth.token,
@@ -1301,7 +1418,31 @@ async def create_lead(body: LeadCreate, auth: AuthContext = Depends(get_auth)) -
                 {"number": f"eq.{normalized}"},
                 {"duplicate_number": True},
             )
-        return {"lead": inserted[0]}
+        # Auto-enroll new manual leads into Phase 1 so every number starts in Phase 1
+        try:
+            p1_rows, _ = await sb.select(
+                auth.token,
+                "call_phases",
+                {"phase_number": "eq.1", "status": "neq.archived", "order": "id.asc", "limit": "1", "select": "id"},
+            )
+            if p1_rows:
+                await sb.insert(
+                    auth.token,
+                    "phase_leads",
+                    {
+                        "phase_id": p1_rows[0]["id"],
+                        "lead_id": created_lead["id"],
+                        "assigned_to": assigned_to,
+                        "call_status": call_status,
+                        "attempts": 0,
+                        "comment": body.comment.strip(),
+                        "next_followup_at": body.next_followup_at or None,
+                        "added_by": auth.user_id,
+                    },
+                )
+        except Exception:
+            pass
+        return {"lead": created_lead}
     except SupabaseAPIError as exc:
         raise _handle_sb_error(exc)
 
@@ -1388,12 +1529,15 @@ async def update_lead(
 
             if pl_row:
                 pl_row["lead"] = rows[0]
-                return {"lead": _merge_phase_lead_row(pl_row)}
+                merged_res = _merge_phase_lead_row(pl_row)
+                await _attach_phase_history_to_leads(auth.token, [merged_res], current_phase_id=phase_id)
+                return {"lead": merged_res}
             return {"lead": rows[0]}
 
         rows = await sb.update(auth.token, "leads", {"id": f"eq.{lead_id}"}, updates)
         if not rows:
             raise HTTPException(status_code=404, detail="Lead not found or access denied")
+        await _attach_phase_history_to_leads(auth.token, rows, current_phase_id=None)
         return {"lead": rows[0]}
     except SupabaseAPIError as exc:
         raise _handle_sb_error(exc)
@@ -2306,6 +2450,7 @@ async def dial_lead(body: DialRequest, auth: AuthContext = Depends(get_auth)) ->
                         pl_merged = pl_upd[0] if pl_upd else pl
                         pl_merged["lead"] = updated_lead
                         updated_lead = _merge_phase_lead_row(pl_merged)
+                        await _attach_phase_history_to_leads(auth.token, [updated_lead], current_phase_id=body.phase_id)
 
         # Close any stale open call_logs and expire old pending commands before dialing
         now_iso = datetime.now(timezone.utc).isoformat()

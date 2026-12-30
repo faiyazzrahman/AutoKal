@@ -279,6 +279,19 @@
                 <option value="Admitted">Admitted</option>
                 <option value="Completed">Completed</option>
               </select>
+              <select id="filter-prev-status" class="filter-select hidden" title="Filter by previous phase status">
+                <option value="">Prev Phase: All</option>
+                <option value="Interested">Prev: Interested</option>
+                <option value="Callback">Prev: Callback</option>
+                <option value="No Answer">Prev: No Answer</option>
+                <option value="Switched Off">Prev: Switched Off</option>
+                <option value="Busy">Prev: Busy</option>
+                <option value="Pending">Prev: Pending</option>
+                <option value="Completed">Prev: Completed</option>
+                <option value="Not Interested">Prev: Not Interested</option>
+                <option value="Wrong Number">Prev: Wrong Number</option>
+                <option value="Admitted">Prev: Admitted</option>
+              </select>
               <select id="filter-assignee" class="filter-select hidden">
                 <option value="">All Callers</option>
                 <option value="mine">Assigned to Me</option>
@@ -371,6 +384,9 @@
 
             <!-- Cross-Phase DNC / Already Admitted Warning -->
             <div id="inspector-dnc-warning" class="dnc-alert-box hidden"></div>
+
+            <!-- Handed-On Previous Phase Status & Notes (visible right above Disposition!) -->
+            <div id="inspector-prev-handoff" class="prev-handoff-card hidden"></div>
 
             <!-- Empty State -->
             <div id="inspector-empty" class="inspector-empty">

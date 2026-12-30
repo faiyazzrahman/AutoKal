@@ -473,5 +473,63 @@ def test_postgrest_1000_row_pagination_cap_fixed(monkeypatch):
         app.dependency_overrides.pop(get_auth, None)
 
 
+def test_phase2_handoff_previous_status_notes_and_prev_filter(monkeypatch):
+    """Verify Phase 2 receives Phase 1 status & notes in previous_phases and supports prev_status filter."""
+    async def fake_select(token, table, params=None, with_count=False):
+        p = dict(params) if isinstance(params, list) else (params or {})
+        if table == "phase_leads" and p.get("phase_id") == "eq.2":
+            return [
+                {"id": 201, "phase_id": 2, "lead_id": 10, "assigned_to": None, "call_status": "Pending", "attempts": 0, "comment": "", "lead": {"id": 10, "name": "Fayaaz", "school": "Girls Ideal", "grade": "Class 8", "number": "01711111111", "number_status": "Valid", "call_status": "Interested", "comment": "highly interested"}},
+                {"id": 202, "phase_id": 2, "lead_id": 11, "assigned_to": None, "call_status": "Callback", "attempts": 1, "comment": "Call at 5 PM", "lead": {"id": 11, "name": "Ayan", "school": "Monipur School", "grade": "Class 9", "number": "01722222222", "number_status": "Valid", "call_status": "Busy", "comment": "call cut"}},
+            ], 2
+        if table == "phase_leads" and "lead_id" in p:
+            return [
+                {"id": 101, "phase_id": 1, "lead_id": 10, "call_status": "Interested", "attempts": 1, "comment": "highly interested", "last_called_at": None, "phase": {"id": 1, "name": "Phase 1", "phase_number": 1, "color": "#0ea5e9", "status": "completed"}},
+                {"id": 201, "phase_id": 2, "lead_id": 10, "call_status": "Pending", "attempts": 0, "comment": "", "last_called_at": None, "phase": {"id": 2, "name": "Phase 2 follow up", "phase_number": 2, "color": "#10b981", "status": "active"}},
+                {"id": 102, "phase_id": 1, "lead_id": 11, "call_status": "Busy", "attempts": 1, "comment": "call cut", "last_called_at": None, "phase": {"id": 1, "name": "Phase 1", "phase_number": 1, "color": "#0ea5e9", "status": "completed"}},
+                {"id": 202, "phase_id": 2, "lead_id": 11, "call_status": "Callback", "attempts": 1, "comment": "Call at 5 PM", "last_called_at": None, "phase": {"id": 2, "name": "Phase 2 follow up", "phase_number": 2, "color": "#10b981", "status": "active"}},
+            ], 4
+        return [], 0
+
+    monkeypatch.setattr(sb, "select", fake_select)
+    app.dependency_overrides[get_auth] = lambda: AuthContext(
+        token="test-token",
+        user_id="admin-1",
+        email="admin@example.com",
+        profile={"id": "admin-1", "role": "admin"},
+    )
+    try:
+        client = TestClient(app)
+
+        # Phase 2 list includes previous_phases from Phase 1 alongside Phase 2's own status & note
+        r = client.get("/api/leads?phase_id=2")
+        assert r.status_code == 200
+        leads = r.json()["leads"]
+        assert len(leads) == 2
+        assert leads[0]["call_status"] == "Pending"
+        assert leads[0]["previous_phases"][0]["phase_number"] == 1
+        assert leads[0]["previous_phases"][0]["call_status"] == "Interested"
+        assert leads[0]["previous_phases"][0]["comment"] == "highly interested"
+        assert leads[1]["call_status"] == "Callback"
+        assert leads[1]["comment"] == "Call at 5 PM"
+        assert leads[1]["previous_phases"][0]["call_status"] == "Busy"
+        assert leads[1]["previous_phases"][0]["comment"] == "call cut"
+
+        # Filtering Phase 2 by previous phase status = Interested returns only Fayaaz
+        r_f = client.get("/api/leads?phase_id=2&prev_status=Interested")
+        assert r_f.status_code == 200
+        assert r_f.json()["total"] == 1
+        assert r_f.json()["leads"][0]["name"] == "Fayaaz"
+
+        # Searching Phase 2 matches Phase 1 notes ("call cut")
+        r_s = client.get("/api/leads?phase_id=2&search=call+cut")
+        assert r_s.status_code == 200
+        assert r_s.json()["total"] == 1
+        assert r_s.json()["leads"][0]["name"] == "Ayan"
+    finally:
+        app.dependency_overrides.pop(get_auth, None)
+
+
+
 
 
