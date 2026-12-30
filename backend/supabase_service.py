@@ -122,7 +122,17 @@ class SupabaseService:
 
     # ── PostgREST ─────────────────────────────────────────────────────────────
 
-    async def select(
+    @staticmethod
+    def _normalize_params(
+        params: list[tuple[str, str]] | dict[str, str] | None,
+    ) -> list[tuple[str, str]]:
+        if params is None:
+            return []
+        if isinstance(params, dict):
+            return list(params.items())
+        return list(params)
+
+    async def _select_page(
         self,
         token: str,
         table: str,
@@ -146,6 +156,82 @@ class SupabaseService:
                     total = int(total_part)
         data = resp.json()
         return (data if isinstance(data, list) else []), total
+
+    async def select(
+        self,
+        token: str,
+        table: str,
+        params: list[tuple[str, str]] | dict[str, str] | None = None,
+        with_count: bool = False,
+    ) -> tuple[list[dict[str, Any]], int | None]:
+        param_list = self._normalize_params(params)
+        req_limit: int | None = None
+        req_offset = 0
+        for k, v in param_list:
+            if k == "limit" and str(v).isdigit():
+                req_limit = int(v)
+            elif k == "offset" and str(v).isdigit():
+                req_offset = int(v)
+
+        # PostgREST caps any single response at 1,000 rows by default.
+        # If caller explicitly requests > 1,000 rows, auto-paginate seamlessly.
+        if req_limit is None or req_limit <= 1000:
+            return await self._select_page(token, table, params, with_count=with_count)
+
+        base_params = [(k, v) for k, v in param_list if k not in ("limit", "offset")]
+        if not any(k == "order" for k, _ in base_params):
+            base_params.append(("order", "id.asc"))
+
+        all_rows: list[dict[str, Any]] = []
+        total_count: int | None = None
+        offset = req_offset
+        page_size = 1000
+        while len(all_rows) < req_limit:
+            batch_limit = min(page_size, req_limit - len(all_rows))
+            page_params = base_params + [("limit", str(batch_limit)), ("offset", str(offset))]
+            rows, total = await self._select_page(
+                token,
+                table,
+                page_params,
+                with_count=(with_count and total_count is None),
+            )
+            if total is not None and total_count is None:
+                total_count = total
+            all_rows.extend(rows)
+            if len(rows) < batch_limit:
+                break
+            offset += len(rows)
+
+        return all_rows, total_count
+
+    async def select_all(
+        self,
+        token: str,
+        table: str,
+        params: list[tuple[str, str]] | dict[str, str] | None = None,
+        page_size: int = 1000,
+        max_rows: int = 50000,
+    ) -> list[dict[str, Any]]:
+        """Fetch every matching row across PostgREST 1,000-row pages without silent truncation."""
+        base_params = [
+            (k, v)
+            for k, v in self._normalize_params(params)
+            if k not in ("limit", "offset")
+        ]
+        if not any(k == "order" for k, _ in base_params):
+            base_params.append(("order", "id.asc"))
+
+        all_rows: list[dict[str, Any]] = []
+        offset = 0
+        while len(all_rows) < max_rows:
+            batch_limit = min(page_size, max_rows - len(all_rows))
+            page_params = base_params + [("limit", str(batch_limit)), ("offset", str(offset))]
+            rows, _ = await self.select(token, table, page_params, with_count=False)
+            all_rows.extend(rows)
+            if len(rows) < batch_limit:
+                break
+            offset += len(rows)
+        return all_rows
 
     async def insert(
         self,

@@ -427,4 +427,51 @@ def test_multiphase_preview_enroll_and_dnc_protection(monkeypatch):
         app.dependency_overrides.pop(get_auth, None)
 
 
+def test_postgrest_1000_row_pagination_cap_fixed(monkeypatch):
+    """Verify select_all & select auto-paginate past Supabase PostgREST's 1,000-row response cap."""
+    total_dataset = [
+        {
+            "id": i,
+            "assigned_to": None,
+            "number_status": "Valid",
+            "call_status": "Pending",
+            "next_followup_at": None,
+            "last_called_at": None,
+        }
+        for i in range(1, 2351)  # 2,350 leads (> 2 full 1,000-row PostgREST pages)
+    ]
+    page_calls = []
+
+    async def fake_select_page(token, table, params=None, with_count=False):
+        p = dict(params) if isinstance(params, list) else (params or {})
+        lim = min(1000, int(p.get("limit", 1000)))  # simulate PostgREST server-side 1,000 cap
+        off = int(p.get("offset", 0))
+        page_calls.append((table, lim, off, p.get("order")))
+        sliced = total_dataset[off : off + lim]
+        return sliced, (len(total_dataset) if with_count else None)
+
+    monkeypatch.setattr(sb, "_select_page", fake_select_page)
+    app.dependency_overrides[get_auth] = lambda: AuthContext(
+        token="test-token",
+        user_id="admin-1",
+        email="admin@example.com",
+        profile={"id": "admin-1", "role": "admin"},
+    )
+    try:
+        client = TestClient(app)
+        resp = client.get("/api/leads/queue-counts")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["all"] == 2350
+        assert body["to_call"] == 2350
+        assert body["unassigned_total"] == 2350
+        # Confirm 3 deterministic pages were fetched (0, 1000, 2000) with order=id.asc
+        assert len(page_calls) == 3
+        assert [c[2] for c in page_calls] == [0, 1000, 2000]
+        assert all(c[3] == "id.asc" for c in page_calls)
+    finally:
+        app.dependency_overrides.pop(get_auth, None)
+
+
+
 

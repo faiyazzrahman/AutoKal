@@ -1113,6 +1113,7 @@
       $("q-cnt-fix").textContent = String(c.needs_fix || 0);
       $("q-cnt-all").textContent = String(c.all || 0);
       $("nav-count-leads").textContent = String(isAdminUser() ? (c.all || 0) : (c.to_call || 0));
+      if ($("nav-count-followups")) $("nav-count-followups").textContent = String(c.callbacks || 0);
       if ($("nav-count-unassigned")) $("nav-count-unassigned").textContent = String(c.unassigned_total || 0);
       if ($("scope-cnt-unassigned")) $("scope-cnt-unassigned").textContent = String(c.unassigned_total || 0);
 
@@ -2416,7 +2417,14 @@
     const grid = $("followups-grid");
     grid.innerHTML = '<div class="muted">Loading follow-ups…</div>';
     try {
-      const res = await api("/api/leads?followups_only=true&sort_by=next_followup_at&sort_dir=asc&limit=200");
+      const qs = new URLSearchParams({
+        followups_only: "true",
+        sort_by: "next_followup_at",
+        sort_dir: "asc",
+        limit: "1000",
+      });
+      if (state.activePhaseId) qs.set("phase_id", String(state.activePhaseId));
+      const res = await api(`/api/leads?${qs.toString()}`);
       const leads = res.leads || [];
       $("nav-count-followups").textContent = String(leads.length);
       if (!leads.length) {
