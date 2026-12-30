@@ -53,6 +53,7 @@ class LeadCreate(BaseModel):
 
 
 class LeadUpdate(BaseModel):
+    phase_id: int | None = None
     coaching_center: str | None = None
     school: str | None = None
     grade: str | None = None
@@ -75,11 +76,13 @@ class BulkDeleteRequest(BaseModel):
 
 class BulkAssignRequest(BaseModel):
     lead_ids: list[int] = Field(min_length=1)
+    phase_id: int | None = None
     assigned_to: str | None = None  # single caller UUID, or None to unassign
     round_robin_user_ids: list[str] | None = None  # optional even split across callers
 
 
 class AssignmentFilter(BaseModel):
+    phase_id: int | None = None
     scope: Literal["unassigned", "all", "caller"] = "unassigned"
     source_caller_id: str | None = None
     campaign_id: int | None = None
@@ -104,11 +107,49 @@ class SmartAssignRequest(AssignmentFilter):
 
 
 class ReclaimLeadsRequest(BaseModel):
+    phase_id: int | None = None
     from_user_id: str
     only_pending: bool = True
     action: Literal["unassign", "transfer", "split_team"] = "unassign"
     to_user_id: str | None = None
     split_caller_ids: list[str] = Field(default_factory=list)
+
+
+class PhaseCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=160)
+    phase_number: int = Field(default=1, ge=1, le=99)
+    description: str = ""
+    script_note: str = ""
+    status: Literal["active", "paused", "completed", "archived"] = "active"
+    color: str = "#4f46e5"
+
+
+class PhaseUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=160)
+    phase_number: int | None = Field(default=None, ge=1, le=99)
+    description: str | None = None
+    script_note: str | None = None
+    status: Literal["active", "paused", "completed", "archived"] | None = None
+    color: str | None = None
+
+
+class PhaseEnrollFilter(BaseModel):
+    source_phase_id: int | None = None
+    campaign_id: int | None = None
+    school: str = ""
+    grade: str = ""
+    coaching_center: str = ""
+    call_statuses: list[str] = Field(default_factory=list)
+    valid_only: bool = True
+    exclude_dnc: bool = True
+    exclude_phase_id: int | None = None
+    lead_ids: list[int] = Field(default_factory=list)
+
+
+class PhaseEnrollRequest(PhaseEnrollFilter):
+    assign_mode: Literal["unassigned", "keep", "even_split", "single"] = "unassigned"
+    target_user_id: str | None = None
+    caller_ids: list[str] = Field(default_factory=list)
 
 
 class DeviceSimUpdate(BaseModel):
@@ -118,6 +159,8 @@ class DeviceSimUpdate(BaseModel):
 class DialRequest(BaseModel):
     device_id: str
     lead_id: int | None = None
+    phase_id: int | None = None
+    phase_lead_id: int | None = None
     phone_number: str
     lead_name: str = ""
     lead_meta: str = ""

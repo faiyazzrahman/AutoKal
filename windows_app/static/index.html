@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AutoKal — Live Outbound Caller</title>
+  <title>AutoKal — Multi-Phase Outbound Caller</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -14,7 +14,7 @@
         <div class="brand-logo">AK</div>
         <div>
           <h1>AutoKal</h1>
-          <p>Live Windows ↔ Android SIM Outbound Caller</p>
+          <p>Multi-Phase Windows ↔ Android SIM Caller</p>
         </div>
       </div>
 
@@ -69,14 +69,14 @@
     </div>
     <div class="incoming-actions">
       <button id="btn-incoming-answer" class="btn btn-call btn-sm" style="grid-column:auto;padding:8px 16px" type="button">📞 Answer</button>
-      <button id="btn-incoming-speaker" class="btn btn-outline btn-sm" type="button" title="Answer directly on phone speaker">🔊 Answer Speaker</button>
+      <button id="btn-incoming-speaker" class="btn btn-outline btn-sm" type="button" title="Answer directly on phone speaker">🔊 Speaker</button>
       <button id="btn-incoming-decline" class="btn btn-danger btn-sm" type="button">✖ Decline</button>
     </div>
   </div>
 
   <!-- Main App Shell -->
   <div id="app-shell" class="app-shell hidden">
-    <!-- Top Header -->
+    <!-- Clean Glass Top Header -->
     <header class="topbar">
       <div class="topbar-left">
         <div class="brand-mini">
@@ -89,7 +89,7 @@
         </div>
       </div>
 
-      <!-- Paired Android Device & Dual-SIM Strip -->
+      <!-- Paired Android Device & Dual-SIM Pill -->
       <div class="device-strip">
         <div class="device-select-wrap">
           <span id="device-dot" class="dot offline"></span>
@@ -101,24 +101,25 @@
           <option value="0">SIM 1</option>
           <option value="1">SIM 2</option>
         </select>
-        <span id="device-meta" class="device-meta">Sign in on Android app to pair</span>
-        <button id="btn-ping-device" class="btn btn-ghost btn-xs" type="button" title="Ping paired phone">Ping</button>
+        <span id="device-meta" class="device-meta">Pair Android app</span>
+        <button id="btn-ping-device" class="btn btn-ghost btn-xs" type="button" title="Ping paired phone">📡</button>
       </div>
 
-      <!-- Auto-Call, Manual Call & Profile Controls -->
+      <!-- Primary Actions, Smooth Theme Switch & Profile -->
       <div class="topbar-right">
-        <a href="/api/download/apk" class="btn btn-sm btn-ghost" download="AutoKal-Caller-v1.0.2.apk" title="Download AutoKal Caller Android APK (v1.0.2)">
-          📱 APK
-        </a>
-        <button id="btn-manual-call" class="btn btn-sm btn-primary" type="button" title="Dial any custom phone number">
+        <button id="btn-manual-call" class="btn btn-sm btn-outline" type="button" title="Dial any custom phone number">
           ⌨ Manual Call
         </button>
         <div class="autodialer-pill">
-          <button id="btn-autodial-toggle" class="btn btn-sm btn-outline" type="button" title="When ON, clicking Save & Next automatically calls the next valid lead">
+          <button id="btn-autodial-toggle" class="btn btn-sm btn-outline" type="button" title="When ON, Save & Next automatically dials the next valid lead">
             ▶ Auto-Call: OFF
           </button>
         </div>
-        <button id="btn-theme" class="btn btn-ghost btn-icon" type="button" title="Toggle Dark/Light Theme">◐</button>
+        <button id="btn-theme" class="theme-toggle" type="button" title="Switch Light / Dark Mode" aria-label="Toggle Light and Dark Mode">
+          <span class="t-icon t-sun">☀</span>
+          <span class="t-icon t-moon">☾</span>
+          <span class="t-thumb"></span>
+        </button>
         <div class="user-badge">
           <span id="user-name">Caller</span>
           <span id="user-role" class="role-chip">caller</span>
@@ -129,12 +130,17 @@
 
     <!-- Body Grid -->
     <div class="workspace">
-      <!-- Left Nav Rail -->
+      <!-- Left Glass Nav Rail -->
       <nav class="sidebar">
         <button class="nav-item active" data-view="dialer" type="button">
           <span class="nav-icon">☎</span>
           <span id="nav-label-dialer">Dialer &amp; Leads</span>
           <span id="nav-count-leads" class="nav-badge">0</span>
+        </button>
+        <button class="nav-item" data-view="phases" type="button">
+          <span class="nav-icon">🌊</span>
+          <span>Call Phases</span>
+          <span id="nav-count-phases" class="nav-badge">0</span>
         </button>
         <button id="nav-assign" class="nav-item hidden" data-view="assign" type="button">
           <span class="nav-icon">📋</span>
@@ -174,7 +180,7 @@
             <div>
               <strong>Connect your Android SIM phone to start calling</strong>
               <div class="muted small">
-                1) Download APK &nbsp;→&nbsp; 2) Sign in with <code id="setup-banner-email">your email</code> &amp; set as Default Phone App &nbsp;→&nbsp; 3) Ready automatically!
+                1) Download APK → 2) Sign in with <code id="setup-banner-email">your email</code> &amp; set as Default Phone App → 3) Ready automatically!
               </div>
             </div>
           </div>
@@ -186,15 +192,26 @@
         </div>
 
         <div class="dialer-split">
-          <!-- Left: Leads Table & Filters -->
+          <!-- Left: Phase Bar, Queue, Table -->
           <section class="leads-pane">
-            <!-- Caller/Admin Queue Header Strip -->
+            <!-- Multi-Phase Switcher Bar -->
+            <div class="phase-bar">
+              <div id="dialer-phase-pills" class="phase-pills">
+                <button class="phase-pill active" data-phase="" type="button">All Leads</button>
+              </div>
+              <div class="phase-bar-actions">
+                <button id="btn-dialer-new-phase" class="btn btn-outline btn-xs hidden" type="button">+ New Phase</button>
+                <button id="btn-start-queue" class="btn btn-call btn-xs" style="grid-column:auto;padding:5px 12px;font-size:12px" type="button" title="Turn on Auto-Call and dial the first lead in your queue">⚡ Start Calling</button>
+              </div>
+            </div>
+
+            <!-- Caller/Admin Queue Strip -->
             <div class="queue-strip">
               <div id="queue-pills" class="queue-pills">
                 <button class="q-pill active" data-queue="to_call" type="button">📞 To Call <span id="q-cnt-to-call" class="q-cnt">0</span></button>
                 <button class="q-pill" data-queue="callbacks" type="button">⏰ Callbacks <span id="q-cnt-callbacks" class="q-cnt">0</span></button>
                 <button class="q-pill" data-queue="completed" type="button">✓ Done <span id="q-cnt-completed" class="q-cnt">0</span></button>
-                <button class="q-pill" data-queue="needs_fix" type="button">⚠ Fix Number <span id="q-cnt-fix" class="q-cnt">0</span></button>
+                <button class="q-pill" data-queue="needs_fix" type="button">⚠ Fix <span id="q-cnt-fix" class="q-cnt">0</span></button>
                 <button class="q-pill" data-queue="" type="button">All <span id="q-cnt-all" class="q-cnt">0</span></button>
               </div>
               <div class="queue-strip-right">
@@ -207,32 +224,38 @@
                   <span id="caller-progress-text" class="small muted">0 / 0 done</span>
                   <div class="mini-track"><div id="caller-progress-fill" class="mini-fill" style="width:0%"></div></div>
                 </div>
-                <button id="btn-start-queue" class="btn btn-call btn-xs" style="grid-column:auto;padding:5px 11px;font-size:12px" type="button" title="Turn on Auto-Call and dial the first lead in your queue">⚡ Start Calling</button>
               </div>
             </div>
 
-            <!-- Action Toolbar -->
+            <!-- Decluttered Search & Actions Toolbar -->
             <div class="toolbar">
               <div class="search-wrap">
-                <input id="filter-search" type="search" placeholder="Search name, number, school, comment…" />
+                <input id="filter-search" type="search" placeholder="Search name, number, school, notes…" />
               </div>
               <div class="toolbar-actions">
-                <button id="btn-toggle-filters" class="btn btn-ghost btn-sm" type="button" title="Show or hide extra filters">⚙ Filters</button>
-                <button id="btn-add-lead" class="btn btn-primary btn-sm" type="button">+ Add Lead</button>
-                <button id="btn-import-csv" class="btn btn-outline btn-sm hidden" type="button">⬆ Import Sheet</button>
-                <button id="btn-quick-assign-tab" class="btn btn-outline btn-sm hidden" type="button">📋 Assign Calls</button>
-                <button id="btn-import-demo" class="btn btn-ghost btn-sm hidden" type="button" title="Import Demo csv.csv from workspace">★ Demo CSV</button>
-                <button id="btn-export-csv" class="btn btn-ghost btn-sm hidden" type="button" title="Export filtered leads as CSV">⬇ CSV</button>
-                <button id="btn-export-xls" class="btn btn-ghost btn-sm hidden" type="button" title="Export filtered leads as Excel (.xls)">⬇ XLS</button>
+                <button id="btn-toggle-filters" class="btn btn-ghost btn-sm" type="button" title="Filter by school, class, status">
+                  ⚙ Filters <span id="active-filter-count" class="q-cnt hidden">0</span>
+                </button>
+                <button id="btn-add-lead" class="btn btn-primary btn-sm" type="button">+ Lead</button>
+                <div id="sheet-tools-wrap" class="dropdown-wrap hidden">
+                  <button id="btn-sheet-tools" class="btn btn-outline btn-sm" type="button">Sheet ▾</button>
+                  <div id="sheet-tools-menu" class="dropdown-menu hidden">
+                    <button id="btn-import-csv" class="dropdown-item" type="button">⬆ Import CSV / Excel</button>
+                    <button id="btn-export-xls" class="dropdown-item" type="button">⬇ Export Excel (.xls)</button>
+                    <button id="btn-export-csv" class="dropdown-item" type="button">⬇ Export CSV</button>
+                    <button id="btn-quick-assign-tab" class="dropdown-item" type="button">📋 Assign Calls Hub</button>
+                    <button id="btn-import-demo" class="dropdown-item hidden" type="button">★ Import Demo CSV</button>
+                  </div>
+                </div>
                 <button id="btn-refresh" class="btn btn-ghost btn-sm" type="button" title="Refresh">↻</button>
               </div>
             </div>
 
-            <!-- Facet Filters (collapsible for clean workspace) -->
-            <div id="filters-bar" class="filters-bar">
+            <!-- Collapsible Facet Filters (hidden by default for calm workspace) -->
+            <div id="filters-bar" class="filters-bar hidden">
               <select id="filter-campaign" class="filter-select"><option value="">All Sheets / Batches</option></select>
               <select id="filter-school" class="filter-select"><option value="">All Schools</option></select>
-              <select id="filter-grade" class="filter-select"><option value="">All Grades</option></select>
+              <select id="filter-grade" class="filter-select"><option value="">All Classes</option></select>
               <select id="filter-coaching" class="filter-select"><option value="">All Coaching Centers</option></select>
               <select id="filter-group" class="filter-select"><option value="">All Groups</option></select>
               <select id="filter-num-status" class="filter-select">
@@ -269,34 +292,34 @@
 
             <!-- Quick Bulk Bar -->
             <div id="bulk-bar" class="bulk-bar hidden">
-              <span><strong id="bulk-count">0</strong> leads selected</span>
+              <span><strong id="bulk-count">0</strong> selected</span>
               <div class="bulk-actions">
-                <button id="btn-bulk-assign" class="btn btn-sm btn-primary hidden" type="button">📋 Assign / Split Selected</button>
-                <button id="btn-bulk-export-xls" class="btn btn-sm btn-outline hidden" type="button" title="Export selected leads as Excel (.xls)">⬇ Export XLS</button>
-                <button id="btn-bulk-delete" class="btn btn-sm btn-danger hidden" type="button">Delete Selected</button>
+                <button id="btn-bulk-add-phase" class="btn btn-sm btn-primary hidden" type="button">🌊 Add to Phase</button>
+                <button id="btn-bulk-assign" class="btn btn-sm btn-outline hidden" type="button">📋 Assign / Split</button>
+                <button id="btn-bulk-export-xls" class="btn btn-sm btn-outline hidden" type="button">⬇ Export XLS</button>
+                <button id="btn-bulk-delete" class="btn btn-sm btn-danger hidden" type="button">Delete</button>
                 <button id="btn-bulk-clear" class="btn btn-xs btn-ghost" type="button">Cancel</button>
               </div>
             </div>
 
-            <!-- Table Wrapper -->
+            <!-- Clean Table Wrapper -->
             <div class="table-wrap">
               <table class="leads-table">
                 <thead>
                   <tr>
                     <th class="col-check"><input id="check-all" type="checkbox" /></th>
                     <th class="col-sl">SL</th>
-                    <th>Lead &amp; Info</th>
-                    <th>Number</th>
-                    <th id="th-assignee" class="hidden">Assigned To</th>
-                    <th>Num Status</th>
-                    <th>Call Status</th>
+                    <th>Lead &amp; School</th>
+                    <th>Phone</th>
+                    <th id="th-assignee" class="hidden">Caller</th>
+                    <th>Status</th>
                     <th class="col-num">Att.</th>
                     <th>Notes</th>
-                    <th class="col-actions">Action</th>
+                    <th class="col-actions">Call</th>
                   </tr>
                 </thead>
                 <tbody id="leads-tbody">
-                  <tr><td colspan="10" class="empty-cell">Loading leads…</td></tr>
+                  <tr><td colspan="9" class="empty-cell">Loading leads…</td></tr>
                 </tbody>
               </table>
             </div>
@@ -312,7 +335,7 @@
             </div>
           </section>
 
-          <!-- Right: Live Call HUD & Inspector Drawer -->
+          <!-- Right: Glass Live Call HUD & Decluttered Inspector -->
           <aside class="inspector-pane">
             <!-- Live Call Control HUD -->
             <div id="call-hud" class="call-hud state-idle">
@@ -323,7 +346,7 @@
               <div class="hud-identity">
                 <div id="hud-name" class="hud-name">Select a lead to call</div>
                 <div id="hud-number" class="hud-number">—</div>
-                <div id="hud-meta" class="hud-meta">Coaching Center • School • Grade</div>
+                <div id="hud-meta" class="hud-meta">School • Class • Group</div>
               </div>
               <div id="autodial-countdown" class="autodial-banner hidden">
                 <span>Next lead in <strong id="countdown-sec">8</strong>s</span>
@@ -340,15 +363,28 @@
               </div>
             </div>
 
-            <!-- Lead Detail & Quick Wrap-Up -->
-            <div id="inspector-empty" class="inspector-empty">
-              Select any lead from the table to inspect details, edit numbers, call via your Android SIM, or log outcomes.
+            <!-- Active Phase Script Hint -->
+            <div id="inspector-phase-script" class="phase-script-box hidden">
+              <div id="inspector-phase-script-title" class="phase-script-title">Phase Script</div>
+              <div id="inspector-phase-script-body"></div>
             </div>
 
+            <!-- Cross-Phase DNC / Already Admitted Warning -->
+            <div id="inspector-dnc-warning" class="dnc-alert-box hidden"></div>
+
+            <!-- Empty State -->
+            <div id="inspector-empty" class="inspector-empty">
+              Select any lead from the table to inspect details, see past phases, call via your Android SIM, or log outcomes.
+            </div>
+
+            <!-- Streamlined Lead Inspector -->
             <div id="inspector-body" class="inspector-body hidden">
-              <!-- Quick Disposition Chips -->
+              <!-- 1. Quick Call Disposition -->
               <div class="section-block">
-                <div class="section-label">Quick Call Disposition</div>
+                <div class="section-label">
+                  <span>Call Disposition</span>
+                  <span id="inspector-active-phase-tag" class="badge badge-phase hidden"></span>
+                </div>
                 <div id="disposition-chips" class="chips-grid">
                   <button type="button" class="chip" data-status="Interested">Interested</button>
                   <button type="button" class="chip" data-status="Callback">Callback</button>
@@ -363,58 +399,11 @@
                 </div>
               </div>
 
-              <!-- Editable Lead Details -->
+              <!-- 2. Fast Wrap-Up Form (Notes + Follow-up + Save & Next immediately accessible!) -->
               <form id="inspector-form" class="inspector-form">
-                <div class="form-row">
-                  <div class="field">
-                    <label>Name</label>
-                    <input id="edit-name" type="text" />
-                  </div>
-                  <div class="field">
-                    <label>Contact Type</label>
-                    <select id="edit-contact-type">
-                      <option value="">Unspecified</option>
-                      <option value="Student">Student</option>
-                      <option value="Father">Father</option>
-                      <option value="Mother">Mother</option>
-                      <option value="Guardian">Guardian</option>
-                      <option value="Other">Other</option>
-                    </select>
-                  </div>
-                </div>
-
                 <div class="field">
-                  <label>Phone Number <span id="edit-number-preview" class="inline-preview"></span></label>
-                  <input id="edit-number" type="text" placeholder="01XXXXXXXXX or +880 1XXX-XXXXXX" />
-                </div>
-
-                <div class="form-row">
-                  <div class="field">
-                    <label>Coaching Center</label>
-                    <input id="edit-coaching" type="text" />
-                  </div>
-                  <div class="field">
-                    <label>School</label>
-                    <input id="edit-school" type="text" />
-                  </div>
-                </div>
-
-                <div class="form-row">
-                  <div class="field">
-                    <label>Grade</label>
-                    <input id="edit-grade" type="text" />
-                  </div>
-                  <div class="field">
-                    <label>Group</label>
-                    <input id="edit-group" type="text" />
-                  </div>
-                </div>
-
-                <div id="edit-assignee-wrap" class="field hidden">
-                  <label>Assigned Caller</label>
-                  <select id="edit-assignee">
-                    <option value="">Unassigned Pool</option>
-                  </select>
+                  <label>Call Notes <span id="notes-phase-hint" class="muted"></span></label>
+                  <textarea id="edit-comment" rows="3" placeholder="Key notes from this call…"></textarea>
                 </div>
 
                 <div class="field">
@@ -423,27 +412,91 @@
                     <input id="edit-followup" type="datetime-local" />
                     <button type="button" class="btn btn-ghost btn-xs" data-quick-followup="1h">+1h</button>
                     <button type="button" class="btn btn-ghost btn-xs" data-quick-followup="tomorrow">Tmrw</button>
-                    <button type="button" class="btn btn-ghost btn-xs" data-quick-followup="clear">Clear</button>
+                    <button type="button" class="btn btn-ghost btn-xs" data-quick-followup="clear">✕</button>
                   </div>
                 </div>
 
-                <div class="field">
-                  <label>Call Comment / Notes</label>
-                  <textarea id="edit-comment" rows="3" placeholder="Write key notes from the call…"></textarea>
-                </div>
-
                 <div class="inspector-actions">
-                  <button id="btn-save-lead" class="btn btn-outline btn-sm" type="submit">Save Changes</button>
+                  <button id="btn-save-lead" class="btn btn-outline btn-sm" type="submit">Save</button>
                   <button id="btn-save-next" class="btn btn-primary btn-sm" type="button">Save &amp; Next (Ctrl+↵)</button>
                   <button id="btn-delete-lead" class="btn btn-danger-ghost btn-sm" type="button" title="Delete lead">🗑</button>
                 </div>
+
+                <!-- 3. Collapsible Full Contact Details (auto-opens if number needs fixing) -->
+                <details id="lead-details-accordion" class="details-card">
+                  <summary>Edit Contact Details &amp; Number</summary>
+                  <div class="details-card-body">
+                    <div class="form-row">
+                      <div class="field">
+                        <label>Name</label>
+                        <input id="edit-name" type="text" />
+                      </div>
+                      <div class="field">
+                        <label>Contact Type</label>
+                        <select id="edit-contact-type">
+                          <option value="">Unspecified</option>
+                          <option value="Student">Student</option>
+                          <option value="Father">Father</option>
+                          <option value="Mother">Mother</option>
+                          <option value="Guardian">Guardian</option>
+                          <option value="Other">Other</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div class="field">
+                      <label>Phone Number <span id="edit-number-preview" class="inline-preview"></span></label>
+                      <input id="edit-number" type="text" placeholder="01XXXXXXXXX or +880 1XXX-XXXXXX" />
+                    </div>
+
+                    <div class="form-row">
+                      <div class="field">
+                        <label>School</label>
+                        <input id="edit-school" type="text" />
+                      </div>
+                      <div class="field">
+                        <label>Class / Grade</label>
+                        <input id="edit-grade" type="text" />
+                      </div>
+                    </div>
+
+                    <div class="form-row">
+                      <div class="field">
+                        <label>Group / Section</label>
+                        <input id="edit-group" type="text" />
+                      </div>
+                      <div class="field">
+                        <label>Coaching Center</label>
+                        <input id="edit-coaching" type="text" />
+                      </div>
+                    </div>
+
+                    <div id="edit-assignee-wrap" class="field hidden">
+                      <label>Assigned Caller</label>
+                      <select id="edit-assignee">
+                        <option value="">Unassigned Pool</option>
+                      </select>
+                    </div>
+                  </div>
+                </details>
               </form>
 
-              <!-- Call History Timeline -->
+              <!-- 4. Multi-Phase Journey (shows previous phases' outcomes & notes!) -->
+              <div class="section-block">
+                <div class="section-label">
+                  <span>Phase Journey</span>
+                  <button id="btn-lead-add-phase" class="btn btn-ghost btn-xs hidden" type="button">+ Enroll</button>
+                </div>
+                <div id="lead-phase-journey" class="journey-list">
+                  <div class="muted small">Not enrolled in any phase yet.</div>
+                </div>
+              </div>
+
+              <!-- 5. Call History Timeline -->
               <div class="section-block">
                 <div class="section-label">Call History (<span id="lead-attempts">0</span> attempts)</div>
                 <div id="lead-call-history" class="history-list">
-                  <div class="muted">No calls logged yet.</div>
+                  <div class="muted small">No calls logged yet.</div>
                 </div>
               </div>
             </div>
@@ -451,15 +504,38 @@
         </div>
       </main>
 
+      <!-- View 1A: Call Phases Command Center -->
+      <main id="view-phases" class="view">
+        <div class="page-header">
+          <div>
+            <h2>Call Phases</h2>
+            <p class="muted">Run multiple calling phases in parallel for different numbers — promote Interested or Retry leads into Phase 2, Phase 3 &amp; beyond while preserving full history.</p>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <label class="check-pill">
+              <input id="phases-show-archived" type="checkbox" /> Archived
+            </label>
+            <button id="btn-create-phase" class="btn btn-primary btn-sm hidden" type="button">+ New Call Phase</button>
+            <button id="btn-refresh-phases" class="btn btn-outline btn-sm" type="button">↻ Refresh</button>
+          </div>
+        </div>
+
+        <div id="phases-kpi-grid" class="kpi-grid"></div>
+        <div id="phases-grid" class="phases-grid"></div>
+      </main>
+
       <!-- View 1B: Smart Call Assignment Hub (Admin Only) -->
       <main id="view-assign" class="view">
         <div class="page-header">
           <div>
             <h2>Smart Call Assignment</h2>
-            <p class="muted">Distribute numbers to callers in seconds — each caller sees <strong>only</strong> the leads assigned to them.</p>
+            <p class="muted">Distribute numbers per Call Phase or across all leads — each caller sees <strong>only</strong> what's assigned to them.</p>
           </div>
-          <div style="display:flex;gap:8px">
-            <button id="btn-assign-import" class="btn btn-outline btn-sm" type="button">⬆ Import New Sheet</button>
+          <div style="display:flex;gap:8px;align-items:center">
+            <select id="assign-phase-select" class="filter-select" style="max-width:240px">
+              <option value="">All Leads (Master Pool)</option>
+            </select>
+            <button id="btn-assign-import" class="btn btn-outline btn-sm" type="button">⬆ Import Sheet</button>
             <button id="btn-refresh-assign" class="btn btn-outline btn-sm" type="button">↻ Refresh</button>
           </div>
         </div>
@@ -494,8 +570,8 @@
 
             <div class="form-row" style="margin-bottom:10px">
               <div class="field">
-                <label>Grade</label>
-                <select id="assign-filter-grade"><option value="">All Grades</option></select>
+                <label>Class / Grade</label>
+                <select id="assign-filter-grade"><option value="">All Classes</option></select>
               </div>
               <div class="field">
                 <label>Coaching Center</label>
@@ -530,7 +606,7 @@
                 <input id="assign-even-max" type="number" min="1" placeholder="All matching leads" />
               </div>
               <div class="field">
-                <label>Select Callers to Split Across <span id="assign-even-preview" class="inline-preview" style="color:var(--green)"></span></label>
+                <label>Select Callers to Split Across <span id="assign-even-preview" class="inline-preview" style="color:var(--green-text)"></span></label>
                 <div id="assign-even-callers" class="caller-pick-list"></div>
               </div>
               <button id="btn-run-even" class="btn btn-primary btn-lg btn-block" style="margin-top:12px" type="button">⚖ Distribute Evenly</button>
@@ -594,12 +670,21 @@
         <div class="page-header">
           <div>
             <h2>Live Calling Analytics</h2>
-            <p class="muted">Real-time metrics across campaigns, schools, grades, and team callers.</p>
+            <p class="muted">Real-time metrics across call phases, schools, classes, and team callers.</p>
           </div>
-          <button id="btn-refresh-analytics" class="btn btn-outline btn-sm" type="button">↻ Refresh</button>
+          <div style="display:flex;gap:8px;align-items:center">
+            <select id="analytics-phase-select" class="filter-select" style="max-width:240px">
+              <option value="">All Phases (Overall)</option>
+            </select>
+            <button id="btn-refresh-analytics" class="btn btn-outline btn-sm" type="button">↻ Refresh</button>
+          </div>
         </div>
         <div id="kpi-grid" class="kpi-grid"></div>
         <div class="analytics-grid">
+          <div class="panel full-span">
+            <h3>Multi-Phase Progress &amp; Conversion</h3>
+            <div id="chart-phases" class="bar-chart"></div>
+          </div>
           <div class="panel">
             <h3>Call Status Breakdown</h3>
             <div id="chart-status" class="bar-chart"></div>
@@ -649,6 +734,169 @@
     </div>
   </div>
 
+  <!-- Modal: Create / Edit Call Phase -->
+  <div id="modal-phase" class="modal-backdrop hidden">
+    <div class="modal-card" style="max-width:560px">
+      <div class="modal-head">
+        <h3 id="modal-phase-title">Create Call Phase</h3>
+        <button class="modal-close" data-close-modal type="button">✕</button>
+      </div>
+      <form id="form-phase" class="modal-body">
+        <input id="phase-edit-id" type="hidden" />
+        <div class="form-row">
+          <div class="field">
+            <label>Phase Name *</label>
+            <input id="phase-name" required placeholder="e.g. Phase 2 — Interested Follow-Up" />
+          </div>
+          <div class="field">
+            <label>Phase Number</label>
+            <input id="phase-number" type="number" min="1" max="99" value="2" />
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="field">
+            <label>Status</label>
+            <select id="phase-status">
+              <option value="active">Active</option>
+              <option value="paused">Paused</option>
+              <option value="completed">Completed</option>
+              <option value="archived">Archived</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Accent Color</label>
+            <div id="phase-color-swatches" class="color-swatches">
+              <button type="button" class="color-swatch active" data-color="#4f46e5" style="background:#4f46e5"></button>
+              <button type="button" class="color-swatch" data-color="#0ea5e9" style="background:#0ea5e9"></button>
+              <button type="button" class="color-swatch" data-color="#10b981" style="background:#10b981"></button>
+              <button type="button" class="color-swatch" data-color="#f59e0b" style="background:#f59e0b"></button>
+              <button type="button" class="color-swatch" data-color="#ec4899" style="background:#ec4899"></button>
+              <button type="button" class="color-swatch" data-color="#8b5cf6" style="background:#8b5cf6"></button>
+            </div>
+          </div>
+        </div>
+        <div class="field">
+          <label>Description</label>
+          <input id="phase-desc" type="text" placeholder="e.g. Invite interested Class 8-10 leads to Friday free demo class" />
+        </div>
+        <div class="field">
+          <label>Caller Script / Talking Points (shown in Dialer during calls)</label>
+          <textarea id="phase-script" rows="3" placeholder="e.g. Hi, calling from Diction Coaching! Last time you showed interest for Class 8 — we have a free trial class this Friday at 4 PM…"></textarea>
+        </div>
+        <div id="phase-create-enroll-hint" class="auth-hint">
+          After saving, you can immediately select which numbers to enroll into this phase (e.g. Interested leads from Phase 1, Retry Unreachable, or specific Schools/Classes).
+        </div>
+        <div class="modal-foot">
+          <button class="btn btn-ghost" data-close-modal type="button">Cancel</button>
+          <button id="btn-submit-phase" class="btn btn-primary" type="submit">Save Phase</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Enroll Numbers Into a Call Phase -->
+  <div id="modal-enroll-phase" class="modal-backdrop hidden">
+    <div class="modal-card" style="max-width:580px">
+      <div class="modal-head">
+        <h3 id="enroll-modal-title">Add Numbers to Call Phase</h3>
+        <button class="modal-close" data-close-modal type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <label>Target Call Phase</label>
+          <select id="enroll-target-phase"></select>
+        </div>
+
+        <div id="enroll-selected-banner" class="alert-success hidden"></div>
+
+        <div id="enroll-filter-section" style="display:flex;flex-direction:column;gap:11px">
+          <div class="field">
+            <label>Quick Real-Life Presets</label>
+            <div id="enroll-presets" class="preset-row">
+              <button type="button" class="preset-btn" data-preset="interested">🔥 Interested &amp; Callbacks</button>
+              <button type="button" class="preset-btn" data-preset="retry">🔁 Retry Unreachable</button>
+              <button type="button" class="preset-btn" data-preset="pending">✨ Fresh Uncalled</button>
+              <button type="button" class="preset-btn" data-preset="all">📋 All Eligible</button>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div class="field">
+              <label>Pull From Previous Phase (optional)</label>
+              <select id="enroll-source-phase">
+                <option value="">All Master Leads</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Sheet / Campaign</label>
+              <select id="enroll-campaign">
+                <option value="">All Sheets / Campaigns</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div class="field">
+              <label>School</label>
+              <select id="enroll-school"><option value="">All Schools</option></select>
+            </div>
+            <div class="field">
+              <label>Class / Grade</label>
+              <select id="enroll-grade"><option value="">All Classes</option></select>
+            </div>
+          </div>
+
+          <div class="field">
+            <label>Previous Call Status Filter (leave none selected for any status)</label>
+            <div id="enroll-status-chips" class="chips-grid">
+              <button type="button" class="chip" data-estatus="Pending">Pending</button>
+              <button type="button" class="chip" data-estatus="Interested">Interested</button>
+              <button type="button" class="chip" data-estatus="Callback">Callback</button>
+              <button type="button" class="chip" data-estatus="No Answer">No Answer</button>
+              <button type="button" class="chip" data-estatus="Switched Off">Switched Off</button>
+              <button type="button" class="chip" data-estatus="Busy">Busy</button>
+              <button type="button" class="chip" data-estatus="Completed">Completed</button>
+            </div>
+          </div>
+
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <label class="check-pill"><input id="enroll-valid-only" type="checkbox" checked /> Valid numbers only</label>
+            <label class="check-pill"><input id="enroll-exclude-dnc" type="checkbox" checked /> Skip Admitted / Wrong Number / Not Interested</label>
+          </div>
+
+          <div class="match-banner">
+            <div>
+              <span id="enroll-match-count" class="match-big">0</span>
+              <span class="muted"> eligible numbers ready</span>
+              <div id="enroll-match-sub" class="small muted"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div class="field">
+            <label>Assignment in This Phase</label>
+            <select id="enroll-assign-mode">
+              <option value="unassigned">Leave Unassigned (assign later)</option>
+              <option value="keep">Keep Previous Caller</option>
+              <option value="even_split">Even Split Across Active Callers</option>
+              <option value="single">Assign All to One Caller</option>
+            </select>
+          </div>
+          <div id="enroll-single-caller-wrap" class="field hidden">
+            <label>Target Caller</label>
+            <select id="enroll-single-caller"></select>
+          </div>
+        </div>
+
+        <div class="modal-foot">
+          <button class="btn btn-ghost" data-close-modal type="button">Cancel</button>
+          <button id="btn-confirm-enroll" class="btn btn-primary" type="button">🌊 Enroll Numbers</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Modal: Add Lead -->
   <div id="modal-add-lead" class="modal-backdrop hidden">
     <div class="modal-card">
@@ -666,7 +914,7 @@
           <div class="field"><label>School</label><input name="school" placeholder="Police Smrity School" /></div>
         </div>
         <div class="form-row">
-          <div class="field"><label>Grade</label><input name="grade" placeholder="SSC 27" /></div>
+          <div class="field"><label>Class / Grade</label><input name="grade" placeholder="Class 8" /></div>
           <div class="field"><label>Group</label><input name="group_name" placeholder="Science" /></div>
         </div>
         <div class="form-row">
@@ -708,11 +956,18 @@
       <form id="form-import-csv" class="modal-body">
         <div class="field">
           <label>Campaign / Batch Name</label>
-          <input id="csv-campaign-name" type="text" placeholder="e.g. Police Smrity School SSC 27" />
+          <input id="csv-campaign-name" type="text" placeholder="e.g. Mirpur Marketing Batch 2" />
         </div>
         <div class="field">
           <label>Spreadsheet File (.csv, .xls, .xlsx — multi-sheet supported)</label>
           <input id="csv-file-input" type="file" accept=".csv,.xls,.xlsx,.xlsm,text/csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required />
+        </div>
+        <div id="csv-phase-wrap" class="field hidden">
+          <label>Call Phase Enrollment</label>
+          <select id="csv-phase-select">
+            <option value="__AUTO__">Auto-create new "Phase 1 — [Batch Name]" (Recommended)</option>
+            <option value="__NONE__">Don't add to a phase yet</option>
+          </select>
         </div>
         <div id="csv-assign-wrap" class="field hidden">
           <label>After Import — Assign Leads</label>
@@ -730,7 +985,7 @@
           <input id="csv-only-core" type="checkbox" checked />
           Only import Name, Number, School &amp; Grade (leave other fields blank)
         </label>
-        <p class="muted small">Reads <strong>all sheets</strong> in Excel workbooks, auto-normalizes <code>+880</code> / <code>01XXXXXXXXX</code> numbers (including Excel numeric cells without leading zeros), flags <em>Manual Input Needed</em> / <em>Missing</em> rows, and detects duplicates.</p>
+        <p class="muted small">Reads <strong>all sheets</strong> in Excel workbooks, auto-normalizes <code>+880</code> / <code>01XXXXXXXXX</code> numbers, flags <em>Manual Input Needed</em> / <em>Missing</em> rows, and detects duplicates.</p>
         <div class="modal-foot">
           <button class="btn btn-ghost" data-close-modal type="button">Cancel</button>
           <button id="btn-submit-csv" class="btn btn-primary" type="submit">Upload &amp; Import</button>

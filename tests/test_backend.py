@@ -101,12 +101,25 @@ def test_fastapi_routes_and_auth_guards():
     assert client.post("/api/assignments/preview", json={}).status_code == 401
     assert client.post("/api/assignments/distribute", json={"mode": "even_split"}).status_code == 401
     assert client.post("/api/assignments/reclaim", json={"from_user_id": "u1"}).status_code == 401
+    assert client.get("/api/phases").status_code == 401
+    assert client.post("/api/phases", json={"name": "Phase 2"}).status_code == 401
+    assert client.post("/api/phases/preview-enroll", json={}).status_code == 401
+    assert client.post("/api/phases/1/enroll", json={}).status_code == 401
+    assert client.get("/api/leads/1/phases").status_code == 401
 
-    # Verify new Smart Assign UI & Queue controls are served
+    # Verify new Multi-Phase, Glass UI, Theme Toggle & Smart Assign UI hooks are served
     assert "view-assign" in r_index.text
+    assert "view-phases" in r_index.text
+    assert "dialer-phase-pills" in r_index.text
+    assert "modal-enroll-phase" in r_index.text
+    assert "theme-toggle" in r_index.text
+    assert 'data-theme="light"' in r_index.text
     assert "queue-pills" in r_index.text
     assert "btn-export-xls" in r_index.text
     assert "btn-bulk-export-xls" in r_index.text
+    assert "backdrop-filter" in r_css.text
+    assert "theme-transitioning" in r_css.text
+    assert "/api/phases" in r_js.text
     assert "/api/assignments/overview" in r_js.text
     assert "/api/assignments/distribute" in r_js.text
     assert "/api/leads/export-xls" in r_js.text
@@ -325,5 +338,93 @@ def test_export_xls_endpoint(monkeypatch):
         assert resp_bad.status_code == 400
     finally:
         app.dependency_overrides.pop(get_auth, None)
+
+
+def test_multiphase_preview_enroll_and_dnc_protection(monkeypatch):
+    """Verify multi-phase candidate filtering, DNC exclusion, duplicate skip, and phase-lead merging."""
+    async def fake_select(token, table, params, with_count=False):
+        if table == "phase_leads":
+            p_dict = dict(params) if isinstance(params, list) else params
+            # Target exclusion lookup (phase 2 already has lead 1)
+            if p_dict.get("phase_id") == "eq.2" and p_dict.get("select") == "lead_id":
+                return [{"lead_id": 1}], 1
+            # Source phase 1 rows
+            if p_dict.get("phase_id") == "eq.1":
+                return [
+                    {"id": 101, "phase_id": 1, "lead_id": 1, "assigned_to": "u1", "call_status": "Interested", "attempts": 1, "comment": "P1 note", "lead": {"id": 1, "name": "Already Enrolled", "school": "Girls Ideal", "grade": "Class 8", "number_status": "Valid", "call_status": "Interested"}},
+                    {"id": 102, "phase_id": 1, "lead_id": 2, "assigned_to": "u1", "call_status": "Interested", "attempts": 1, "comment": "Wants demo", "lead": {"id": 2, "name": "Afrin", "school": "Girls Ideal", "grade": "Class 8", "number_status": "Valid", "call_status": "Interested"}},
+                    {"id": 103, "phase_id": 1, "lead_id": 3, "assigned_to": "u2", "call_status": "Admitted", "attempts": 2, "comment": "Paid", "lead": {"id": 3, "name": "Admitted Student", "school": "Girls Ideal", "grade": "Class 8", "number_status": "Valid", "call_status": "Admitted"}},
+                    {"id": 104, "phase_id": 1, "lead_id": 4, "assigned_to": "u2", "call_status": "Wrong Number", "attempts": 1, "comment": "Wrong", "lead": {"id": 4, "name": "Wrong Num", "school": "Girls Ideal", "grade": "Class 8", "number_status": "Valid", "call_status": "Wrong Number"}},
+                    {"id": 105, "phase_id": 1, "lead_id": 5, "assigned_to": None, "call_status": "Callback", "attempts": 1, "comment": "Call Friday", "lead": {"id": 5, "name": "Nusrat", "school": "Monipur School", "grade": "Class 9", "number_status": "Valid", "call_status": "Callback"}},
+                ], 5
+        return [], 0
+
+    inserted_batches = []
+
+    async def fake_insert(token, table, rows, chunk_size=200):
+        batch = rows if isinstance(rows, list) else [rows]
+        inserted_batches.append((table, batch))
+        return [{"id": 500 + i, **r} for i, r in enumerate(batch)]
+
+    monkeypatch.setattr(sb, "select", fake_select)
+    monkeypatch.setattr(sb, "insert", fake_insert)
+    app.dependency_overrides[get_auth] = lambda: AuthContext(
+        token="test-token",
+        user_id="admin-1",
+        email="admin@example.com",
+        profile={"id": "admin-1", "role": "admin"},
+    )
+    try:
+        client = TestClient(app)
+
+        # Preview promoting from Phase 1 into Phase 2 (should exclude lead 1 already in phase 2, and leads 3 & 4 DNC!)
+        r_prev = client.post(
+            "/api/phases/preview-enroll",
+            json={
+                "source_phase_id": 1,
+                "exclude_phase_id": 2,
+                "call_statuses": ["Interested", "Callback"],
+                "valid_only": True,
+                "exclude_dnc": True,
+            },
+        )
+        assert r_prev.status_code == 200
+        prev_data = r_prev.json()
+        assert prev_data["matching_count"] == 2  # Leads 2 & 5 only
+        assert prev_data["already_enrolled_excluded"] == 1  # Lead 1 skipped
+
+        # Enroll into Phase 2 preserving previous caller assignment
+        r_enr = client.post(
+            "/api/phases/2/enroll",
+            json={
+                "source_phase_id": 1,
+                "call_statuses": ["Interested", "Callback"],
+                "valid_only": True,
+                "exclude_dnc": True,
+                "assign_mode": "keep",
+            },
+        )
+        assert r_enr.status_code == 200
+        assert r_enr.json()["enrolled"] == 2
+        assert r_enr.json()["already_enrolled_excluded"] == 1
+        assert inserted_batches[0][0] == "phase_leads"
+        enrolled_rows = inserted_batches[0][1]
+        assert [r["lead_id"] for r in enrolled_rows] == [2, 5]
+        assert all(r["call_status"] == "Pending" and r["attempts"] == 0 for r in enrolled_rows)
+        assert enrolled_rows[0]["assigned_to"] == "u1"
+        assert enrolled_rows[1]["assigned_to"] is None
+
+        # Phase-scoped GET /api/leads?phase_id=1 merges phase_leads state cleanly
+        r_leads = client.get("/api/leads?phase_id=1&search=Afrin")
+        assert r_leads.status_code == 200
+        ldata = r_leads.json()
+        assert ldata["total"] == 1
+        assert ldata["leads"][0]["name"] == "Afrin"
+        assert ldata["leads"][0]["phase_id"] == 1
+        assert ldata["leads"][0]["phase_lead_id"] == 102
+        assert ldata["leads"][0]["comment"] == "Wants demo"
+    finally:
+        app.dependency_overrides.pop(get_auth, None)
+
 
 

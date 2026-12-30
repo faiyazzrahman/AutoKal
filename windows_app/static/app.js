@@ -18,6 +18,15 @@
     selectedDeviceId: localStorage.getItem("autokal_device") || "",
     team: [],
     campaigns: [],
+    phases: [],
+    activePhaseId: localStorage.getItem("autokal_phase_id") ? Number(localStorage.getItem("autokal_phase_id")) : null,
+    assignPhaseId: null,
+    analyticsPhaseId: null,
+    cachedFilters: { schools: [], grades: [], coaching_centers: [], groups: [] },
+    enrollSelectedLeadIds: [],
+    enrollStatuses: new Set(),
+    phaseModalColor: "#4f46e5",
+    pendingFollowupSourcePhaseId: null,
     queueFilter: "to_call",
     adminScope: "",
     queueCounts: {},
@@ -381,6 +390,12 @@
       $("btn-export-csv").classList.toggle("hidden", !isAdmin);
       $("btn-export-xls").classList.toggle("hidden", !isAdmin);
       $("btn-import-demo").classList.toggle("hidden", !(isAdmin && state.demoCsvAvailable));
+      if ($("sheet-tools-wrap")) $("sheet-tools-wrap").classList.toggle("hidden", !isAdmin);
+      if ($("btn-dialer-new-phase")) $("btn-dialer-new-phase").classList.toggle("hidden", !isAdmin);
+      if ($("btn-create-phase")) $("btn-create-phase").classList.toggle("hidden", !isAdmin);
+      if ($("btn-bulk-add-phase")) $("btn-bulk-add-phase").classList.toggle("hidden", !isAdmin);
+      if ($("btn-lead-add-phase")) $("btn-lead-add-phase").classList.toggle("hidden", !isAdmin);
+      if ($("csv-phase-wrap")) $("csv-phase-wrap").classList.toggle("hidden", !isAdmin);
       $("btn-bulk-assign").classList.toggle("hidden", !isAdmin);
       $("btn-bulk-export-xls").classList.toggle("hidden", !isAdmin);
       $("btn-bulk-delete").classList.toggle("hidden", !isAdmin);
@@ -388,10 +403,10 @@
       if ($("btn-add-member")) $("btn-add-member").classList.toggle("hidden", !isAdmin);
       if ($("team-members-panel")) $("team-members-panel").classList.toggle("hidden", !isAdmin);
 
-      // Keep extra filters collapsed by default for callers so the workspace is ultra clean
-      state.filtersOpen = isAdmin;
-      $("filters-bar").classList.toggle("hidden", !state.filtersOpen);
-      $("btn-toggle-filters").classList.toggle("active", state.filtersOpen);
+      // Keep extra filters collapsed by default for a calm, decluttered workspace
+      state.filtersOpen = false;
+      $("filters-bar").classList.add("hidden");
+      $("btn-toggle-filters").classList.remove("active");
 
       // Default to "To Call" queue so callers immediately see only numbers they need to dial
       state.queueFilter = "to_call";
@@ -402,7 +417,8 @@
       $("auth-screen").classList.add("hidden");
       $("app-shell").classList.remove("hidden");
 
-      await Promise.all([loadTeam(), loadFilters(), loadDevices(), loadQueueCounts(), loadLeads()]);
+      await Promise.all([loadTeam(), loadFilters(), loadPhases(), loadDevices()]);
+      await Promise.all([loadQueueCounts(), loadLeads()]);
       scheduleProactiveRefresh();
       connectWebSocket();
     } catch (err) {
@@ -764,6 +780,8 @@
         body: JSON.stringify({
           device_id: state.selectedDeviceId,
           lead_id: lead.id,
+          phase_id: state.activePhaseId || null,
+          phase_lead_id: lead.phase_lead_id || null,
           phone_number: lead.number,
           lead_name: lead.name || "(No Name)",
           sim_slot: simSlot,
@@ -1033,6 +1051,26 @@
     });
   }
 
+  function getActivePhaseObj() {
+    if (!state.activePhaseId) return null;
+    return state.phases.find((p) => Number(p.id) === Number(state.activePhaseId)) || null;
+  }
+
+  function updateActiveFilterBadge() {
+    const ids = [
+      "filter-campaign", "filter-coaching", "filter-school", "filter-grade", "filter-group",
+      "filter-num-status", "filter-call-status",
+    ];
+    let count = 0;
+    ids.forEach((id) => { if ($(id) && $(id).value) count++; });
+    if ($("filter-dupes") && $("filter-dupes").checked) count++;
+    const badge = $("active-filter-count");
+    if (badge) {
+      badge.textContent = String(count);
+      badge.classList.toggle("hidden", count === 0);
+    }
+  }
+
   function currentFilterQuery() {
     const params = new URLSearchParams();
     const assigneeVal = isAdminUser()
@@ -1040,6 +1078,7 @@
       : "";
     const map = {
       search: $("filter-search").value.trim(),
+      phase_id: state.activePhaseId ? String(state.activePhaseId) : "",
       campaign_id: $("filter-campaign") ? $("filter-campaign").value : "",
       coaching_center: $("filter-coaching").value,
       school: $("filter-school").value,
@@ -1054,12 +1093,14 @@
       if (v) params.set(k, v);
     });
     if ($("filter-dupes").checked) params.set("duplicates_only", "true");
+    updateActiveFilterBadge();
     return params;
   }
 
   async function loadQueueCounts() {
     try {
       const qs = new URLSearchParams();
+      if (state.activePhaseId) qs.set("phase_id", String(state.activePhaseId));
       if (isAdminUser()) {
         const scope = $("filter-assignee").value || state.adminScope;
         if (scope) qs.set("assigned_to", scope);
@@ -1089,6 +1130,12 @@
     try {
       const f = await api("/api/leads/filters");
       state.campaigns = f.campaigns || [];
+      state.cachedFilters = {
+        schools: f.schools || [],
+        grades: f.grades || [],
+        coaching_centers: f.coaching_centers || [],
+        groups: f.groups || [],
+      };
       if ($("filter-campaign")) {
         const sel = $("filter-campaign");
         const cur = sel.value;
@@ -1099,7 +1146,7 @@
       }
       fillSelect($("filter-coaching"), f.coaching_centers, "All Coaching Centers");
       fillSelect($("filter-school"), f.schools, "All Schools");
-      fillSelect($("filter-grade"), f.grades, "All Grades");
+      fillSelect($("filter-grade"), f.grades, "All Classes");
       fillSelect($("filter-group"), f.groups, "All Groups");
     } catch (_) {}
   }
@@ -1142,15 +1189,15 @@
   function renderLeadsTable() {
     const tbody = $("leads-tbody");
     const isAdmin = isAdminUser();
-    const colSpan = isAdmin ? 10 : 9;
+    const colSpan = isAdmin ? 9 : 8;
     if (!state.leads.length) {
       let emptyMsg;
       if (!isAdmin && state.queueFilter === "to_call" && (state.queueCounts.all || 0) === 0) {
-        emptyMsg = "No calls assigned to you yet. Ask your Team Admin to assign leads from <strong>Assign Calls</strong> — they will appear here immediately.";
+        emptyMsg = "No calls assigned to you in this phase yet. Ask your Team Admin to assign leads from <strong>Assign Calls</strong> — they will appear here immediately.";
       } else if (!isAdmin && state.queueFilter === "to_call") {
-        emptyMsg = "All caught up! You have finished calling every valid number in your queue. Switch to <strong>Done</strong> or <strong>All</strong> to review.";
+        emptyMsg = "All caught up! Every valid number in this queue is handled. Switch to <strong>Done</strong> or pick another <strong>Call Phase</strong>.";
       } else if (isAdmin) {
-        emptyMsg = "No leads match this view. Click <strong>⬆ Import Sheet</strong>, switch queue tabs, or reset filters.";
+        emptyMsg = "No leads match this view. Switch Call Phases, enroll numbers, or reset filters.";
       } else {
         emptyMsg = "No leads match your current filter.";
       }
@@ -1163,14 +1210,16 @@
           const isChecked = state.checkedIds.has(lead.id);
           const isCalling = state.activeCall?.lead_id === lead.id;
           const sub = [lead.school, lead.grade, lead.group_name, lead.contact_type].filter(Boolean).join(" • ");
+          const numWarn = lead.number_status !== "Valid" ? numStatusBadge(lead.number_status) : "";
           const dupPill = lead.duplicate_number ? '<span class="badge badge-dup">DUP</span>' : "";
+          const phoneBadges = (numWarn || dupPill) ? `<div class="phone-sub-badges">${numWarn}${dupPill}</div>` : "";
           const canCall = lead.number_status === "Valid" && lead.number;
           const assigneeCell = isAdmin
             ? `<td><span class="assignee-chip ${lead.assigned_to ? "" : "unassigned"}">${escapeHtml(getCallerName(lead.assigned_to))}</span></td>`
             : "";
           return `
             <tr data-id="${lead.id}" class="${isSel ? "selected" : ""} ${isCalling ? "calling-row" : ""}">
-              <td class="col-check" onclick="event.stopPropagation()">
+              <td class="col-check">
                 <input type="checkbox" class="row-check" data-id="${lead.id}" ${isChecked ? "checked" : ""} />
               </td>
               <td class="col-sl">${serialNo}</td>
@@ -1178,13 +1227,15 @@
                 <div class="lead-name">${escapeHtml(lead.name || "(No Name)")}</div>
                 <div class="lead-sub">${escapeHtml(sub)}</div>
               </td>
-              <td class="phone-cell">${escapeHtml(lead.number || lead.number_raw || "—")}</td>
+              <td>
+                <div class="phone-cell">${escapeHtml(lead.number || lead.number_raw || "—")}</div>
+                ${phoneBadges}
+              </td>
               ${assigneeCell}
-              <td>${numStatusBadge(lead.number_status)}${dupPill}</td>
               <td><span class="badge ${statusClass(lead.call_status)}">${escapeHtml(lead.call_status)}</span></td>
-              <td class="col-num">${lead.attempts || 0}</td>
+              <td class="col-num"><span class="att-chip">${lead.attempts || 0}×</span></td>
               <td><div class="comment-preview" title="${escapeHtml(lead.comment)}">${escapeHtml(lead.comment || "—")}</div></td>
-              <td class="col-actions" onclick="event.stopPropagation()">
+              <td class="col-actions">
                 <button class="btn btn-xs ${canCall ? "btn-primary" : "btn-ghost"}" data-quick-call="${lead.id}" ${canCall ? "" : "disabled"} title="Call via Android SIM">📞</button>
                 ${isAdmin ? `<button class="btn btn-xs btn-ghost" data-quick-del="${lead.id}" title="Delete lead">🗑</button>` : ""}
               </td>
@@ -1196,7 +1247,9 @@
 
     const start = state.totalLeads ? state.page * PAGE_SIZE + 1 : 0;
     const end = Math.min(state.totalLeads, (state.page + 1) * PAGE_SIZE);
-    $("table-summary").textContent = `Showing ${start}–${end} of ${state.totalLeads} leads`;
+    const activePhase = getActivePhaseObj();
+    const phaseSuffix = activePhase ? ` • ${activePhase.name}` : "";
+    $("table-summary").textContent = `Showing ${start}–${end} of ${state.totalLeads} leads${phaseSuffix}`;
     $("page-label").textContent = `Page ${state.page + 1}`;
     $("btn-prev-page").disabled = state.page === 0;
     $("btn-next-page").disabled = end >= state.totalLeads;
@@ -1212,12 +1265,40 @@
       populateInspector(lead);
       updateHudForLead(lead);
       loadLeadCallHistory(leadId);
+      loadLeadPhaseJourney(leadId);
+    }
+  }
+
+  function renderActivePhaseScript() {
+    const box = $("inspector-phase-script");
+    if (!box) return;
+    const ph = getActivePhaseObj();
+    if (ph && ph.script_note && ph.script_note.trim()) {
+      $("inspector-phase-script-title").textContent = `P${ph.phase_number} Script — ${ph.name}`;
+      $("inspector-phase-script-body").textContent = ph.script_note;
+      box.classList.remove("hidden");
+    } else {
+      box.classList.add("hidden");
+    }
+    const tag = $("inspector-active-phase-tag");
+    const hint = $("notes-phase-hint");
+    if (tag) {
+      if (ph) {
+        tag.textContent = `P${ph.phase_number}: ${ph.name}`;
+        tag.classList.remove("hidden");
+      } else {
+        tag.classList.add("hidden");
+      }
+    }
+    if (hint) {
+      hint.textContent = ph ? `(saved to P${ph.phase_number})` : "";
     }
   }
 
   function populateInspector(lead) {
     $("inspector-empty").classList.add("hidden");
     $("inspector-body").classList.remove("hidden");
+    renderActivePhaseScript();
 
     $("edit-name").value = lead.name || "";
     $("edit-contact-type").value = lead.contact_type || "";
@@ -1232,6 +1313,12 @@
       $("edit-assignee").value = lead.assigned_to || "";
     }
 
+    // Auto-open contact details accordion only when phone needs fixing
+    const acc = $("lead-details-accordion");
+    if (acc) {
+      acc.open = lead.number_status !== "Valid";
+    }
+
     if (lead.next_followup_at) {
       const dt = new Date(lead.next_followup_at);
       const localIso = new Date(dt.getTime() - dt.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
@@ -1243,6 +1330,48 @@
     state.activeDisposition = lead.call_status || "Pending";
     syncDispositionChips();
     updateNumberPreview();
+  }
+
+  async function loadLeadPhaseJourney(leadId) {
+    const wrap = $("lead-phase-journey");
+    const dncBox = $("inspector-dnc-warning");
+    if (!wrap) return;
+    try {
+      const res = await api(`/api/leads/${leadId}/phases`);
+      const journey = res.journey || [];
+      const flags = res.dnc_flags || [];
+
+      if (dncBox) {
+        if (flags.length) {
+          dncBox.textContent = `⚠ Prior phase alert: marked ${flags.join(" / ")} in an earlier call phase.`;
+          dncBox.classList.remove("hidden");
+        } else {
+          dncBox.classList.add("hidden");
+        }
+      }
+
+      if (!journey.length) {
+        wrap.innerHTML = '<div class="muted small">Not enrolled in any call phase yet.</div>';
+        return;
+      }
+      wrap.innerHTML = journey
+        .map((j) => {
+          const isCur = state.activePhaseId && Number(j.phase_id) === Number(state.activePhaseId);
+          return `
+            <div class="journey-item" style="border-left-color:${escapeHtml(j.color || "#4f46e5")}">
+              <div class="journey-head">
+                <strong>P${j.phase_number} • ${escapeHtml(j.phase_name)}${isCur ? " (Current)" : ""}</strong>
+                <span class="badge ${statusClass(j.call_status)}">${escapeHtml(j.call_status)}</span>
+              </div>
+              <div class="muted small">${j.attempts || 0} att.${j.last_called_at ? " • " + escapeHtml(new Date(j.last_called_at).toLocaleDateString()) : ""}</div>
+              ${j.comment ? `<div class="journey-note">“${escapeHtml(j.comment)}”</div>` : ""}
+            </div>
+          `;
+        })
+        .join("");
+    } catch (_) {
+      wrap.innerHTML = '<div class="muted small">Unable to load phase history.</div>';
+    }
   }
 
   function syncDispositionChips() {
@@ -1263,6 +1392,7 @@
     if (!lead) return;
     const followupVal = $("edit-followup").value;
     const payload = {
+      phase_id: state.activePhaseId || null,
       name: $("edit-name").value.trim(),
       contact_type: $("edit-contact-type").value,
       number: $("edit-number").value.trim(),
@@ -1287,7 +1417,9 @@
       renderLeadsTable();
       populateInspector(res.lead);
       updateHudForLead(res.lead);
+      loadLeadPhaseJourney(lead.id);
       loadQueueCounts();
+      loadPhases();
       toast("Lead updated", "success");
 
       if (advanceNext) {
@@ -1334,10 +1466,12 @@
       wrap.innerHTML = logs
         .map((l) => {
           const when = new Date(l.started_at).toLocaleString();
+          const ph = l.phase_id ? state.phases.find((p) => Number(p.id) === Number(l.phase_id)) : null;
+          const phBadge = ph ? `<span class="badge badge-phase">P${ph.phase_number}</span> ` : "";
           return `
             <div class="history-item">
               <div>
-                <strong>${escapeHtml(l.state.toUpperCase())}</strong> • SIM ${(l.sim_slot || 0) + 1}
+                ${phBadge}<strong>${escapeHtml(l.state.toUpperCase())}</strong> • SIM ${(l.sim_slot || 0) + 1}
                 <div class="muted small">${escapeHtml(when)}</div>
               </div>
               <div class="phone-cell">${formatDuration(l.duration_seconds)}</div>
@@ -1392,6 +1526,15 @@
       if (isAdminUser()) {
         qs.set("assign_mode", assignMode);
         if (assignMode === "single" && assignTo) qs.set("assign_to", assignTo);
+        const phaseChoice = $("csv-phase-select") ? $("csv-phase-select").value : "__AUTO__";
+        if (phaseChoice === "__NONE__") {
+          qs.set("auto_create_phase", "false");
+        } else if (phaseChoice && phaseChoice !== "__AUTO__") {
+          qs.set("phase_id", phaseChoice);
+          qs.set("auto_create_phase", "false");
+        } else {
+          qs.set("auto_create_phase", "true");
+        }
       }
       const res = await api(`/api/leads/import-csv?${qs.toString()}`, { method: "POST", body: fd });
       closeModals();
@@ -1411,8 +1554,9 @@
         `Imported ${res.imported} leads${sheetInfo} (${res.valid} valid, ${res.manual_input_needed} manual)${assignNote}`,
         "success"
       );
-      await Promise.all([loadFilters(), loadQueueCounts(), loadLeads()]);
+      await Promise.all([loadFilters(), loadPhases(), loadQueueCounts(), loadLeads()]);
       if ($("view-assign").classList.contains("active")) loadAssignHub();
+      if ($("view-phases").classList.contains("active")) renderPhasesView();
     } catch (err) {
       toast(err.message, "error");
     } finally {
@@ -1525,9 +1669,9 @@
     let body;
     if (mode === "round_robin") {
       const rrIds = Array.from(document.querySelectorAll(".rr-user-check:checked")).map((el) => el.value);
-      body = { lead_ids: ids, round_robin_user_ids: rrIds };
+      body = { lead_ids: ids, phase_id: state.activePhaseId || null, round_robin_user_ids: rrIds };
     } else {
-      body = { lead_ids: ids, assigned_to: $("assign-single-select").value || null };
+      body = { lead_ids: ids, phase_id: state.activePhaseId || null, assigned_to: $("assign-single-select").value || null };
     }
     try {
       const res = await api("/api/leads/bulk-assign", { method: "POST", body: JSON.stringify(body) });
@@ -1535,7 +1679,7 @@
       state.checkedIds.clear();
       $("check-all").checked = false;
       toast(`Assigned ${res.updated} leads`, "success");
-      await Promise.all([loadQueueCounts(), loadLeads()]);
+      await Promise.all([loadPhases(), loadQueueCounts(), loadLeads()]);
     } catch (err) {
       toast(err.message, "error");
     }
@@ -1569,7 +1713,392 @@
           .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.full_name || m.email)} (${m.role})</option>`)
           .join("");
       }
+
+      if (state.leads.length) renderLeadsTable();
     } catch (_) {}
+  }
+
+  // ── Multi-Phase Calling Engine (Phases Switcher, View, Builder & Enrollment) ─
+
+  async function loadPhases() {
+    try {
+      const includeArchived = $("phases-show-archived") ? $("phases-show-archived").checked : false;
+      const res = await api(`/api/phases?include_archived=${includeArchived ? "true" : "false"}`);
+      state.phases = res.phases || [];
+
+      if (state.activePhaseId && !state.phases.some((p) => Number(p.id) === Number(state.activePhaseId))) {
+        state.activePhaseId = null;
+        localStorage.removeItem("autokal_phase_id");
+      }
+
+      const activeCount = state.phases.filter((p) => p.status === "active").length;
+      if ($("nav-count-phases")) $("nav-count-phases").textContent = String(activeCount || state.phases.length);
+
+      renderDialerPhasePills();
+      syncPhaseDropdowns();
+      renderActivePhaseScript();
+
+      if ($("view-phases") && $("view-phases").classList.contains("active")) {
+        renderPhasesView();
+      }
+    } catch (_) {}
+  }
+
+  function renderDialerPhasePills() {
+    const wrap = $("dialer-phase-pills");
+    if (!wrap) return;
+    const visiblePhases = state.phases.filter((p) => p.status !== "archived");
+    const allBtn = `<button class="phase-pill ${!state.activePhaseId ? "active" : ""}" data-phase="" type="button">All Leads</button>`;
+    const pills = visiblePhases
+      .map((p) => {
+        const active = Number(state.activePhaseId) === Number(p.id);
+        return `
+          <button class="phase-pill ${active ? "active" : ""}" data-phase="${p.id}" type="button" title="${escapeHtml(p.description || p.name)}">
+            <span class="phase-dot" style="background:${escapeHtml(p.color || "#4f46e5")}"></span>
+            <span>P${p.phase_number} • ${escapeHtml(p.name)}</span>
+            <span class="p-cnt">${p.to_call || 0}</span>
+          </button>
+        `;
+      })
+      .join("");
+    wrap.innerHTML = allBtn + pills;
+  }
+
+  function syncPhaseDropdowns() {
+    const nonArchived = state.phases.filter((p) => p.status !== "archived");
+    const opts = nonArchived
+      .map((p) => `<option value="${p.id}">P${p.phase_number} — ${escapeHtml(p.name)} (${p.total || 0})</option>`)
+      .join("");
+
+    if ($("assign-phase-select")) {
+      const sel = $("assign-phase-select");
+      const cur = state.assignPhaseId ? String(state.assignPhaseId) : sel.value;
+      sel.innerHTML = '<option value="">All Leads (Master Pool)</option>' + opts;
+      sel.value = cur;
+    }
+    if ($("analytics-phase-select")) {
+      const sel = $("analytics-phase-select");
+      const cur = state.analyticsPhaseId ? String(state.analyticsPhaseId) : sel.value;
+      sel.innerHTML = '<option value="">All Phases (Overall)</option>' + opts;
+      sel.value = cur;
+    }
+    if ($("csv-phase-select")) {
+      const sel = $("csv-phase-select");
+      const cur = sel.value || "__AUTO__";
+      sel.innerHTML =
+        '<option value="__AUTO__">Auto-create new "Phase 1 — [Batch Name]" (Recommended)</option>' +
+        opts +
+        '<option value="__NONE__">Don\'t add to a phase yet</option>';
+      sel.value = cur;
+    }
+  }
+
+  function renderPhasesView() {
+    const kpiGrid = $("phases-kpi-grid");
+    const grid = $("phases-grid");
+    if (!grid) return;
+    const isAdmin = isAdminUser();
+    const list = state.phases || [];
+
+    const activeCount = list.filter((p) => p.status === "active").length;
+    const totalEnrolled = list.reduce((a, p) => a + (p.total || 0), 0);
+    const totalToCall = list.reduce((a, p) => a + (p.to_call || 0), 0);
+    const totalInterested = list.reduce((a, p) => a + (p.interested || 0), 0);
+
+    if (kpiGrid) {
+      kpiGrid.innerHTML = [
+        { label: "Active Phases", val: activeCount, sub: `${list.length} total phases` },
+        { label: "Numbers Enrolled", val: totalEnrolled, sub: "across all call phases" },
+        { label: "Ready To Call", val: totalToCall, sub: "valid pending / retry numbers" },
+        { label: "Interested / Admitted", val: totalInterested, sub: "combined phase conversions" },
+      ]
+        .map(
+          (k) => `
+            <div class="kpi-card">
+              <div class="kpi-label">${k.label}</div>
+              <div class="kpi-val">${k.val}</div>
+              <div class="kpi-sub">${k.sub}</div>
+            </div>
+          `
+        )
+        .join("");
+    }
+
+    if (!list.length) {
+      grid.innerHTML = `<div class="panel full-span"><div class="muted">No call phases yet.${isAdmin ? " Click <strong>+ New Call Phase</strong> to create Phase 1 or Phase 2." : ""}</div></div>`;
+      return;
+    }
+
+    grid.innerHTML = list
+      .map((p) => {
+        const stBadge =
+          p.status === "active"
+            ? '<span class="badge badge-valid">Active</span>'
+            : p.status === "paused"
+            ? '<span class="badge badge-manual">Paused</span>'
+            : p.status === "completed"
+            ? '<span class="badge badge-phase">Completed</span>'
+            : '<span class="badge st-pending">Archived</span>';
+        return `
+          <div class="phase-card">
+            <div class="phase-card-accent" style="background:${escapeHtml(p.color || "#4f46e5")}"></div>
+            <div class="phase-card-head">
+              <div>
+                <div style="display:flex;align-items:center;gap:6px">
+                  <span class="badge badge-phase">Phase ${p.phase_number}</span>
+                  ${stBadge}
+                </div>
+                <div class="phase-card-title">${escapeHtml(p.name)}</div>
+                ${p.description ? `<div class="muted small">${escapeHtml(p.description)}</div>` : ""}
+              </div>
+              <strong class="small" style="color:var(--accent-text)">${p.progress_pct || 0}%</strong>
+            </div>
+
+            <div class="bar-track"><div class="bar-fill" style="width:${p.progress_pct || 0}%;background:${escapeHtml(p.color || "#4f46e5")}"></div></div>
+
+            <div class="workload-stats">
+              <div class="w-stat"><div class="w-stat-val accent">${p.to_call || 0}</div><div class="w-stat-lbl">To Call</div></div>
+              <div class="w-stat"><div class="w-stat-val">${p.total || 0}</div><div class="w-stat-lbl">Enrolled</div></div>
+              <div class="w-stat"><div class="w-stat-val green">${p.interested || 0}</div><div class="w-stat-lbl">Interested</div></div>
+              <div class="w-stat"><div class="w-stat-val">${p.unassigned || 0}</div><div class="w-stat-lbl">Unassigned</div></div>
+            </div>
+
+            ${p.script_note ? `<div class="phase-card-script"><strong>Script:</strong> ${escapeHtml(p.script_note)}</div>` : ""}
+
+            <div class="phase-card-actions">
+              <button class="btn btn-primary btn-xs" data-ph-open="${p.id}" type="button">▶ Open in Dialer</button>
+              ${
+                isAdmin
+                  ? `
+                    <button class="btn btn-outline btn-xs" data-ph-enroll="${p.id}" type="button">+ Add Numbers</button>
+                    <button class="btn btn-outline btn-xs" data-ph-next="${p.id}" type="button" title="Create Phase ${p.phase_number + 1} pulling Interested or Retry leads from this phase">⇄ Follow-Up Phase</button>
+                    <button class="btn btn-ghost btn-xs" data-ph-assign="${p.id}" type="button">📋 Assign</button>
+                    <button class="btn btn-ghost btn-xs" data-ph-edit="${p.id}" type="button">✎ Edit</button>
+                    <button class="btn btn-ghost btn-xs" data-ph-del="${p.id}" type="button" title="Delete phase">🗑</button>
+                  `
+                  : ""
+              }
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function openPhaseModal(phaseObj = null, nextFromPhase = null) {
+    state.pendingFollowupSourcePhaseId = nextFromPhase ? Number(nextFromPhase.id) : null;
+    $("phase-edit-id").value = phaseObj ? String(phaseObj.id) : "";
+    $("modal-phase-title").textContent = phaseObj
+      ? `Edit ${phaseObj.name}`
+      : nextFromPhase
+      ? `Create Phase ${nextFromPhase.phase_number + 1} (from ${nextFromPhase.name})`
+      : "Create New Call Phase";
+
+    $("phase-name").value = phaseObj
+      ? phaseObj.name
+      : nextFromPhase
+      ? `Phase ${nextFromPhase.phase_number + 1} — Follow-Up (${nextFromPhase.name.replace(/^Phase \d+\s*[—-]\s*/i, "")})`
+      : "";
+    $("phase-number").value = String(
+      phaseObj ? phaseObj.phase_number : nextFromPhase ? nextFromPhase.phase_number + 1 : 2
+    );
+    $("phase-status").value = phaseObj ? phaseObj.status : "active";
+    $("phase-desc").value = phaseObj ? (phaseObj.description || "") : "";
+    $("phase-script").value = phaseObj ? (phaseObj.script_note || "") : "";
+    state.phaseModalColor = phaseObj ? (phaseObj.color || "#4f46e5") : nextFromPhase ? "#10b981" : "#4f46e5";
+
+    document.querySelectorAll("#phase-color-swatches .color-swatch").forEach((sw) => {
+      sw.classList.toggle("active", sw.dataset.color === state.phaseModalColor);
+    });
+    if ($("phase-create-enroll-hint")) {
+      $("phase-create-enroll-hint").classList.toggle("hidden", Boolean(phaseObj));
+    }
+    $("btn-submit-phase").textContent = phaseObj ? "Save Changes" : "Create & Pick Numbers →";
+    $("modal-phase").classList.remove("hidden");
+    setTimeout(() => $("phase-name").focus(), 40);
+  }
+
+  async function handlePhaseSubmit(e) {
+    e.preventDefault();
+    const editId = $("phase-edit-id").value;
+    const body = {
+      name: $("phase-name").value.trim(),
+      phase_number: Number($("phase-number").value || 1),
+      status: $("phase-status").value,
+      description: $("phase-desc").value.trim(),
+      script_note: $("phase-script").value.trim(),
+      color: state.phaseModalColor,
+    };
+    $("btn-submit-phase").disabled = true;
+    try {
+      if (editId) {
+        await api(`/api/phases/${editId}`, { method: "PATCH", body: JSON.stringify(body) });
+        closeModals();
+        toast("Call phase updated", "success");
+        await loadPhases();
+      } else {
+        const res = await api("/api/phases", { method: "POST", body: JSON.stringify(body) });
+        const created = res.phase;
+        const sourceId = state.pendingFollowupSourcePhaseId;
+        state.pendingFollowupSourcePhaseId = null;
+        closeModals();
+        toast(`Created "${created.name}" — now pick numbers to enroll!`, "success");
+        await loadPhases();
+        openEnrollModal(created.id, { sourcePhaseId: sourceId, preset: sourceId ? "interested" : null });
+      }
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      $("btn-submit-phase").disabled = false;
+    }
+  }
+
+  function openEnrollModal(targetPhaseId = null, opts = {}) {
+    const selectedIds = Array.isArray(opts.leadIds) ? opts.leadIds : [];
+    state.enrollSelectedLeadIds = selectedIds;
+    state.enrollStatuses = new Set();
+
+    const activePhases = state.phases.filter((p) => p.status !== "archived");
+    if (!activePhases.length) {
+      toast("Create a Call Phase first before enrolling numbers.", "warn");
+      openPhaseModal();
+      return;
+    }
+
+    const targetSel = $("enroll-target-phase");
+    targetSel.innerHTML = activePhases
+      .map((p) => `<option value="${p.id}">P${p.phase_number} — ${escapeHtml(p.name)} (${p.total || 0} enrolled)</option>`)
+      .join("");
+    if (targetPhaseId) targetSel.value = String(targetPhaseId);
+
+    const srcSel = $("enroll-source-phase");
+    srcSel.innerHTML =
+      '<option value="">All Master Leads</option>' +
+      activePhases
+        .map((p) => `<option value="${p.id}">From P${p.phase_number} — ${escapeHtml(p.name)} (${p.total || 0})</option>`)
+        .join("");
+    srcSel.value = opts.sourcePhaseId ? String(opts.sourcePhaseId) : "";
+
+    const campSel = $("enroll-campaign");
+    campSel.innerHTML =
+      '<option value="">All Sheets / Campaigns</option>' +
+      state.campaigns.map((c) => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join("");
+
+    fillSelect($("enroll-school"), state.cachedFilters.schools, "All Schools");
+    fillSelect($("enroll-grade"), state.cachedFilters.grades, "All Classes");
+
+    $("enroll-single-caller").innerHTML = state.team
+      .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.full_name || m.email)} (${m.role})</option>`)
+      .join("");
+
+    $("enroll-valid-only").checked = true;
+    $("enroll-exclude-dnc").checked = true;
+    $("enroll-assign-mode").value = opts.sourcePhaseId ? "keep" : "unassigned";
+    $("enroll-single-caller-wrap").classList.add("hidden");
+
+    const isDirect = selectedIds.length > 0;
+    $("enroll-filter-section").classList.toggle("hidden", isDirect);
+    $("enroll-selected-banner").classList.toggle("hidden", !isDirect);
+    if (isDirect) {
+      $("enroll-modal-title").textContent = `Add ${selectedIds.length} Selected Lead${selectedIds.length === 1 ? "" : "s"} to Phase`;
+      $("enroll-selected-banner").textContent = `Ready to enroll ${selectedIds.length} selected lead${selectedIds.length === 1 ? "" : "s"} into the chosen Call Phase (duplicates already in the phase will be skipped automatically).`;
+    } else {
+      $("enroll-modal-title").textContent = "Add Numbers to Call Phase";
+      applyEnrollPreset(opts.preset || "all");
+    }
+
+    $("modal-enroll-phase").classList.remove("hidden");
+  }
+
+  function applyEnrollPreset(preset) {
+    state.enrollStatuses.clear();
+    if (preset === "interested") {
+      state.enrollStatuses.add("Interested");
+      state.enrollStatuses.add("Callback");
+    } else if (preset === "retry") {
+      state.enrollStatuses.add("No Answer");
+      state.enrollStatuses.add("Switched Off");
+      state.enrollStatuses.add("Busy");
+    } else if (preset === "pending") {
+      state.enrollStatuses.add("Pending");
+    }
+    document.querySelectorAll("#enroll-presets .preset-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.preset === preset);
+    });
+    document.querySelectorAll("#enroll-status-chips .chip").forEach((c) => {
+      c.classList.toggle("active", state.enrollStatuses.has(c.dataset.estatus));
+    });
+    refreshEnrollPreview();
+  }
+
+  function buildEnrollPayload() {
+    const targetId = Number($("enroll-target-phase").value || 0);
+    const srcVal = $("enroll-source-phase").value;
+    const campVal = $("enroll-campaign").value;
+    return {
+      source_phase_id: srcVal ? Number(srcVal) : null,
+      campaign_id: campVal ? Number(campVal) : null,
+      school: $("enroll-school").value || "",
+      grade: $("enroll-grade").value || "",
+      call_statuses: Array.from(state.enrollStatuses),
+      valid_only: $("enroll-valid-only").checked,
+      exclude_dnc: $("enroll-exclude-dnc").checked,
+      exclude_phase_id: targetId || null,
+      lead_ids: state.enrollSelectedLeadIds || [],
+    };
+  }
+
+  async function refreshEnrollPreview() {
+    if (state.enrollSelectedLeadIds.length > 0) return;
+    try {
+      const res = await api("/api/phases/preview-enroll", {
+        method: "POST",
+        body: JSON.stringify(buildEnrollPayload()),
+      });
+      $("enroll-match-count").textContent = String(res.matching_count || 0);
+      const parts = [];
+      if (res.already_enrolled_excluded) {
+        parts.push(`${res.already_enrolled_excluded} already in this phase skipped`);
+      }
+      if (res.top_schools && res.top_schools.length) {
+        parts.push("Top: " + res.top_schools.slice(0, 3).map((s) => `${s.school} (${s.count})`).join(", "));
+      }
+      $("enroll-match-sub").textContent = parts.join(" • ");
+    } catch (_) {}
+  }
+
+  async function confirmEnrollPhase() {
+    const targetId = Number($("enroll-target-phase").value || 0);
+    if (!targetId) {
+      toast("Select a target Call Phase", "warn");
+      return;
+    }
+    const assignMode = $("enroll-assign-mode").value;
+    const payload = Object.assign({}, buildEnrollPayload(), {
+      assign_mode: assignMode,
+      target_user_id: assignMode === "single" ? ($("enroll-single-caller").value || null) : null,
+    });
+    $("btn-confirm-enroll").disabled = true;
+    try {
+      const res = await api(`/api/phases/${targetId}/enroll`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      closeModals();
+      state.enrollSelectedLeadIds = [];
+      state.checkedIds.clear();
+      if ($("check-all")) $("check-all").checked = false;
+      const skipMsg = res.already_enrolled_excluded ? ` (${res.already_enrolled_excluded} already enrolled skipped)` : "";
+      toast(`Enrolled ${res.enrolled} numbers into Call Phase${skipMsg}`, "success");
+      await loadPhases();
+      if ($("view-dialer").classList.contains("active")) {
+        await Promise.all([loadQueueCounts(), loadLeads()]);
+      }
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      $("btn-confirm-enroll").disabled = false;
+    }
   }
 
   // ── Smart Call Assignment Hub (Admin) ───────────────────────────────────────
@@ -1577,6 +2106,7 @@
   function getAssignHubFilterPayload() {
     const campVal = $("assign-filter-campaign").value;
     return {
+      phase_id: state.assignPhaseId || null,
       scope: state.assignSource,
       source_caller_id: state.assignSource === "caller" ? ($("assign-from-caller").value || null) : null,
       campaign_id: campVal ? Number(campVal) : null,
@@ -1632,11 +2162,16 @@
   async function loadAssignHub() {
     if (!isAdminUser()) return;
     try {
-      const data = await api("/api/assignments/overview");
+      const qs = state.assignPhaseId ? `?phase_id=${state.assignPhaseId}` : "";
+      const data = await api(`/api/assignments/overview${qs}`);
       state.assignOverview = data;
       const s = data.summary || {};
       const callers = data.callers || [];
       const onlinePhones = callers.filter((c) => c.device_online).length;
+
+      if ($("assign-phase-select")) {
+        $("assign-phase-select").value = state.assignPhaseId ? String(state.assignPhaseId) : "";
+      }
 
       if ($("nav-count-unassigned")) $("nav-count-unassigned").textContent = String(s.unassigned_total || 0);
       if ($("scope-cnt-unassigned")) $("scope-cnt-unassigned").textContent = String(s.unassigned_total || 0);
@@ -1851,6 +2386,7 @@
     if (!state.reclaimFromUserId) return;
     const action = $("reclaim-action").value;
     const body = {
+      phase_id: state.assignPhaseId || null,
       from_user_id: state.reclaimFromUserId,
       only_pending: $("reclaim-only-pending").checked,
       action,
@@ -1917,7 +2453,8 @@
 
   async function loadAnalyticsView() {
     try {
-      const data = await api("/api/analytics/summary");
+      const qs = state.analyticsPhaseId ? `?phase_id=${state.analyticsPhaseId}` : "";
+      const data = await api(`/api/analytics/summary${qs}`);
       const k = data.kpis;
       const conv = k.total_leads ? ((k.interested / k.total_leads) * 100).toFixed(1) : "0.0";
       $("nav-count-followups").textContent = String(k.due_followups || 0);
@@ -1939,6 +2476,26 @@
           `
         )
         .join("");
+
+      const phasesData = data.by_phase || [];
+      if ($("chart-phases")) {
+        $("chart-phases").innerHTML = phasesData.length
+          ? phasesData
+              .map((p) => {
+                const pct = p.total ? Math.round((p.completed / p.total) * 100) : 0;
+                return `
+                  <div class="bar-row">
+                    <div class="bar-label">
+                      <span><span class="badge badge-phase">P${p.phase_number}</span> <strong>${escapeHtml(p.name)}</strong></span>
+                      <strong>${p.completed}/${p.total} done (${pct}%) • ${p.interested} interested • ${p.admitted} admitted</strong>
+                    </div>
+                    <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${escapeHtml(p.color || "var(--accent)")}"></div></div>
+                  </div>
+                `;
+              })
+              .join("")
+          : '<div class="muted">No call phases yet.</div>';
+      }
 
       const statusEntries = Object.entries(data.by_status || {}).sort((a, b) => b[1] - a[1]);
       const maxSt = Math.max(1, ...statusEntries.map((x) => x[1]));
@@ -2058,6 +2615,7 @@
     document.querySelectorAll(".view").forEach((v) => {
       v.classList.toggle("active", v.id === `view-${viewName}`);
     });
+    if (viewName === "phases") loadPhases().then(renderPhasesView);
     if (viewName === "assign") loadAssignHub();
     if (viewName === "followups") loadFollowupsView();
     if (viewName === "analytics") loadAnalyticsView();
@@ -2082,12 +2640,180 @@
     };
 
     $("btn-theme").onclick = () => {
-      const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-      document.documentElement.dataset.theme = next;
+      const root = document.documentElement;
+      const next = root.dataset.theme === "dark" ? "light" : "dark";
+      root.classList.add("theme-transitioning");
+      root.dataset.theme = next;
       localStorage.setItem("autokal_theme", next);
+      setTimeout(() => root.classList.remove("theme-transitioning"), 420);
     };
-    const savedTheme = localStorage.getItem("autokal_theme");
-    if (savedTheme) document.documentElement.dataset.theme = savedTheme;
+    const savedTheme = localStorage.getItem("autokal_theme") || "light";
+    document.documentElement.dataset.theme = savedTheme;
+
+    // Sheet Tools Dropdown Menu
+    if ($("btn-sheet-tools") && $("sheet-tools-menu")) {
+      $("btn-sheet-tools").onclick = (e) => {
+        e.stopPropagation();
+        $("sheet-tools-menu").classList.toggle("hidden");
+      };
+      document.addEventListener("click", (e) => {
+        if (!e.target.closest("#sheet-tools-wrap")) {
+          $("sheet-tools-menu").classList.add("hidden");
+        }
+      });
+      $("sheet-tools-menu").addEventListener("click", () => {
+        $("sheet-tools-menu").classList.add("hidden");
+      });
+    }
+
+    // Dialer Phase Switcher Pills
+    if ($("dialer-phase-pills")) {
+      $("dialer-phase-pills").onclick = (e) => {
+        const btn = e.target.closest(".phase-pill");
+        if (!btn) return;
+        const val = btn.dataset.phase;
+        state.activePhaseId = val ? Number(val) : null;
+        if (state.activePhaseId) localStorage.setItem("autokal_phase_id", String(state.activePhaseId));
+        else localStorage.removeItem("autokal_phase_id");
+        state.page = 0;
+        renderDialerPhasePills();
+        renderActivePhaseScript();
+        Promise.all([loadQueueCounts(), loadLeads()]);
+      };
+    }
+
+    // Call Phases View & Modals Events
+    if ($("btn-dialer-new-phase")) $("btn-dialer-new-phase").onclick = () => openPhaseModal();
+    if ($("btn-create-phase")) $("btn-create-phase").onclick = () => openPhaseModal();
+    if ($("btn-refresh-phases")) $("btn-refresh-phases").onclick = () => loadPhases().then(renderPhasesView);
+    if ($("phases-show-archived")) $("phases-show-archived").onchange = () => loadPhases().then(renderPhasesView);
+    if ($("form-phase")) $("form-phase").onsubmit = handlePhaseSubmit;
+    if ($("phase-color-swatches")) {
+      $("phase-color-swatches").onclick = (e) => {
+        const sw = e.target.closest(".color-swatch");
+        if (!sw) return;
+        state.phaseModalColor = sw.dataset.color;
+        document.querySelectorAll("#phase-color-swatches .color-swatch").forEach((b) => {
+          b.classList.toggle("active", b === sw);
+        });
+      };
+    }
+
+    if ($("phases-grid")) {
+      $("phases-grid").onclick = async (e) => {
+        const openBtn = e.target.closest("[data-ph-open]");
+        if (openBtn) {
+          state.activePhaseId = Number(openBtn.dataset.phOpen);
+          localStorage.setItem("autokal_phase_id", String(state.activePhaseId));
+          state.page = 0;
+          renderDialerPhasePills();
+          renderActivePhaseScript();
+          switchView("dialer");
+          await Promise.all([loadQueueCounts(), loadLeads()]);
+          return;
+        }
+        const enrollBtn = e.target.closest("[data-ph-enroll]");
+        if (enrollBtn) {
+          openEnrollModal(Number(enrollBtn.dataset.phEnroll));
+          return;
+        }
+        const nextBtn = e.target.closest("[data-ph-next]");
+        if (nextBtn) {
+          const src = state.phases.find((p) => Number(p.id) === Number(nextBtn.dataset.phNext));
+          openPhaseModal(null, src || null);
+          return;
+        }
+        const assignBtn = e.target.closest("[data-ph-assign]");
+        if (assignBtn) {
+          state.assignPhaseId = Number(assignBtn.dataset.phAssign);
+          switchView("assign");
+          return;
+        }
+        const editBtn = e.target.closest("[data-ph-edit]");
+        if (editBtn) {
+          const obj = state.phases.find((p) => Number(p.id) === Number(editBtn.dataset.phEdit));
+          if (obj) openPhaseModal(obj);
+          return;
+        }
+        const delBtn = e.target.closest("[data-ph-del]");
+        if (delBtn) {
+          const pid = Number(delBtn.dataset.phDel);
+          const obj = state.phases.find((p) => Number(p.id) === pid);
+          if (!confirm(`Delete call phase "${obj?.name || pid}"? Master leads and call history will NOT be deleted.`)) return;
+          try {
+            await api(`/api/phases/${pid}`, { method: "DELETE" });
+            if (state.activePhaseId === pid) {
+              state.activePhaseId = null;
+              localStorage.removeItem("autokal_phase_id");
+            }
+            toast("Call phase deleted", "info");
+            await loadPhases();
+            renderPhasesView();
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        }
+      };
+    }
+
+    // Enroll Modal Events
+    if ($("enroll-presets")) {
+      $("enroll-presets").onclick = (e) => {
+        const btn = e.target.closest(".preset-btn");
+        if (btn) applyEnrollPreset(btn.dataset.preset);
+      };
+    }
+    if ($("enroll-status-chips")) {
+      $("enroll-status-chips").onclick = (e) => {
+        const chip = e.target.closest(".chip");
+        if (!chip) return;
+        const st = chip.dataset.estatus;
+        if (state.enrollStatuses.has(st)) state.enrollStatuses.delete(st);
+        else state.enrollStatuses.add(st);
+        chip.classList.toggle("active", state.enrollStatuses.has(st));
+        document.querySelectorAll("#enroll-presets .preset-btn").forEach((b) => b.classList.remove("active"));
+        refreshEnrollPreview();
+      };
+    }
+    [
+      "enroll-target-phase", "enroll-source-phase", "enroll-campaign",
+      "enroll-school", "enroll-grade", "enroll-valid-only", "enroll-exclude-dnc",
+    ].forEach((id) => {
+      if ($(id)) $(id).onchange = refreshEnrollPreview;
+    });
+    if ($("enroll-assign-mode")) {
+      $("enroll-assign-mode").onchange = (e) => {
+        $("enroll-single-caller-wrap").classList.toggle("hidden", e.target.value !== "single");
+      };
+    }
+    if ($("btn-confirm-enroll")) $("btn-confirm-enroll").onclick = confirmEnrollPhase;
+    if ($("btn-bulk-add-phase")) {
+      $("btn-bulk-add-phase").onclick = () => {
+        const ids = Array.from(state.checkedIds);
+        if (!ids.length) return;
+        openEnrollModal(state.activePhaseId || null, { leadIds: ids });
+      };
+    }
+    if ($("btn-lead-add-phase")) {
+      $("btn-lead-add-phase").onclick = () => {
+        if (!state.selectedLeadId) return;
+        openEnrollModal(null, { leadIds: [state.selectedLeadId] });
+      };
+    }
+
+    // Assign Hub & Analytics Phase Selectors
+    if ($("assign-phase-select")) {
+      $("assign-phase-select").onchange = (e) => {
+        state.assignPhaseId = e.target.value ? Number(e.target.value) : null;
+        loadAssignHub();
+      };
+    }
+    if ($("analytics-phase-select")) {
+      $("analytics-phase-select").onchange = (e) => {
+        state.analyticsPhaseId = e.target.value ? Number(e.target.value) : null;
+        loadAnalyticsView();
+      };
+    }
 
     document.querySelectorAll(".nav-item").forEach((btn) => {
       btn.onclick = () => switchView(btn.dataset.view);
@@ -2439,6 +3165,12 @@
         const viewBtn = e.target.closest("[data-wl-view]");
         if (viewBtn) {
           const uid = viewBtn.dataset.wlView;
+          if (state.assignPhaseId) {
+            state.activePhaseId = state.assignPhaseId;
+            localStorage.setItem("autokal_phase_id", String(state.activePhaseId));
+            renderDialerPhasePills();
+            renderActivePhaseScript();
+          }
           $("filter-assignee").value = uid;
           state.adminScope = "";
           syncAdminScopeUI();
@@ -2461,10 +3193,15 @@
           try {
             const res = await api("/api/assignments/reclaim", {
               method: "POST",
-              body: JSON.stringify({ from_user_id: uid, only_pending: true, action: "unassign" }),
+              body: JSON.stringify({
+                phase_id: state.assignPhaseId || null,
+                from_user_id: uid,
+                only_pending: true,
+                action: "unassign",
+              }),
             });
             toast(`Returned ${res.moved} pending leads to Unassigned Pool`, "success");
-            await Promise.all([loadAssignHub(), loadQueueCounts(), loadLeads()]);
+            await Promise.all([loadAssignHub(), loadPhases(), loadQueueCounts(), loadLeads()]);
           } catch (err) {
             toast(err.message, "error");
           }
