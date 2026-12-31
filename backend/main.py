@@ -48,6 +48,7 @@ from .schemas import (
     PhaseUpdate,
     ReclaimLeadsRequest,
     RefreshRequest,
+    ScriptNoteUpsert,
     SignupRequest,
     SmartAssignRequest,
     TeamMemberCreate,
@@ -242,6 +243,48 @@ async def _attach_phase_history_to_leads(
             lead["previous_phases"] = []
 
 
+async def _get_prior_dnc_lead_ids(
+    token: str,
+    phase_id: int,
+) -> set[int]:
+    """Return lead_ids that hit Not Interested / Switched Off / Wrong Number / Admitted in an earlier phase."""
+    try:
+        phases, _ = await sb.select(
+            token,
+            "call_phases",
+            {"select": "id,phase_number"},
+        )
+        cur = next((p for p in phases if int(p["id"]) == int(phase_id)), None)
+        if not cur:
+            return set()
+        cur_num = int(cur.get("phase_number") or 1)
+        prior_phase_ids = [
+            int(p["id"])
+            for p in phases
+            if int(p["id"]) != int(phase_id)
+            and (
+                int(p.get("phase_number") or 1) < cur_num
+                or (int(p.get("phase_number") or 1) == cur_num and int(p["id"]) < int(phase_id))
+            )
+        ]
+        if not prior_phase_ids:
+            return set()
+        dnc_csv = ",".join(DNC_STATUSES)
+        pids_csv = ",".join(str(x) for x in prior_phase_ids)
+        rows = await sb.select_all(
+            token,
+            "phase_leads",
+            {
+                "phase_id": f"in.({pids_csv})",
+                "call_status": f"in.({dnc_csv})",
+                "select": "lead_id",
+            },
+        )
+        return {int(r["lead_id"]) for r in rows if r.get("lead_id") is not None}
+    except Exception:
+        return set()
+
+
 async def _query_phase_leads(
     token: str,
     *,
@@ -310,6 +353,12 @@ async def _query_phase_leads(
             r for r in merged
             if r.get("call_status") == "Callback" or r.get("next_followup_at")
         ]
+
+    # Exclude leads marked Not Interested / Switched Off / Wrong Number / Admitted in earlier phases from the To-Call calling list
+    if queue_filter == "to_call" and prev_status not in DNC_STATUSES:
+        prior_dnc_ids = await _get_prior_dnc_lead_ids(token, phase_id)
+        if prior_dnc_ids:
+            merged = [r for r in merged if int(r["id"]) not in prior_dnc_ids]
 
     # Attach previous phases before filtering if prev_status or search is active
     if prev_status or search.strip():
@@ -847,18 +896,43 @@ async def list_phases(
             p_params["status"] = "neq.archived"
         phases, _ = await sb.select(auth.token, "call_phases", p_params)
         pl_params: dict[str, str] = {
-            "select": "phase_id,assigned_to,call_status,attempts,next_followup_at,lead:leads(number_status)",
+            "select": "phase_id,lead_id,assigned_to,call_status,attempts,next_followup_at,lead:leads(number_status)",
         }
         if not auth.is_admin:
             pl_params["assigned_to"] = f"eq.{auth.user_id}"
         pl_rows = await sb.select_all(auth.token, "phase_leads", pl_params)
+        # Build prior-phase DNC sets per phase so `to_call` excludes leads skipped in earlier phases
+        phase_num_map = {int(p["id"]): int(p.get("phase_number") or 1) for p in phases}
+        dnc_by_phase: dict[int, set[int]] = {}
+        try:
+            dnc_all = await sb.select_all(
+                auth.token,
+                "phase_leads",
+                {"call_status": f"in.({','.join(DNC_STATUSES)})", "select": "phase_id,lead_id"},
+            )
+            for dr in dnc_all:
+                if dr.get("phase_id") is not None and dr.get("lead_id") is not None:
+                    dnc_by_phase.setdefault(int(dr["phase_id"]), set()).add(int(dr["lead_id"]))
+        except Exception:
+            dnc_by_phase = {}
+
+        prior_dnc_for_phase: dict[int, set[int]] = {}
+        for pid, pnum in phase_num_map.items():
+            blocked: set[int] = set()
+            for other_pid, other_leads in dnc_by_phase.items():
+                other_num = phase_num_map.get(other_pid, 1)
+                if other_pid != pid and (other_num < pnum or (other_num == pnum and other_pid < pid)):
+                    blocked.update(other_leads)
+            prior_dnc_for_phase[pid] = blocked
+
         stats: dict[int, dict[str, int]] = {}
         for r in pl_rows:
             pid = r.get("phase_id")
             if pid is None:
                 continue
+            pid_int = int(pid)
             st_box = stats.setdefault(
-                int(pid),
+                pid_int,
                 {
                     "total": 0,
                     "to_call": 0,
@@ -873,8 +947,10 @@ async def list_phases(
             st = r.get("call_status") or "Pending"
             lead_obj = r.get("lead") or {}
             is_valid = lead_obj.get("number_status") == "Valid"
+            lid_val = r.get("lead_id")
+            is_prior_dnc = lid_val is not None and int(lid_val) in prior_dnc_for_phase.get(pid_int, set())
             st_box["total"] += 1
-            if is_valid and st in TO_CALL_STATUSES:
+            if is_valid and st in TO_CALL_STATUSES and not is_prior_dnc:
                 st_box["to_call"] += 1
             if st == "Callback" or r.get("next_followup_at"):
                 st_box["callbacks"] += 1
@@ -1186,19 +1262,22 @@ async def get_queue_counts(
         if phase_id is not None:
             qc_params: dict[str, str] = {
                 "phase_id": f"eq.{phase_id}",
-                "select": "id,assigned_to,call_status,next_followup_at,last_called_at,lead:leads!inner(number_status)",
+                "select": "id,lead_id,assigned_to,call_status,next_followup_at,last_called_at,lead:leads!inner(number_status)",
             }
             if not auth.is_admin:
                 qc_params["assigned_to"] = f"eq.{auth.user_id}"
             raw_pl = await sb.select_all(auth.token, "phase_leads", qc_params)
+            prior_dnc_ids = await _get_prior_dnc_lead_ids(auth.token, phase_id)
             rows = [
                 {
                     "id": r["id"],
+                    "lead_id": r.get("lead_id"),
                     "assigned_to": r.get("assigned_to"),
                     "number_status": (r.get("lead") or {}).get("number_status") or "",
                     "call_status": r.get("call_status") or "Pending",
                     "next_followup_at": r.get("next_followup_at"),
                     "last_called_at": r.get("last_called_at"),
+                    "prior_dnc": r.get("lead_id") is not None and int(r["lead_id"]) in prior_dnc_ids,
                 }
                 for r in raw_pl
             ]
@@ -1221,12 +1300,13 @@ async def get_queue_counts(
             uid = r.get("assigned_to")
             is_valid = r.get("number_status") == "Valid"
             st = r.get("call_status") or "Pending"
+            is_prior_dnc = bool(r.get("prior_dnc"))
             if uid is None:
                 unassigned_total += 1
-                if is_valid and st in TO_CALL_STATUSES:
+                if is_valid and st in TO_CALL_STATUSES and not is_prior_dnc:
                     unassigned_valid += 1
             if uid == auth.user_id:
-                if is_valid and st in TO_CALL_STATUSES:
+                if is_valid and st in TO_CALL_STATUSES and not is_prior_dnc:
                     my_to_call += 1
                 if (r.get("last_called_at") or "").startswith(today_str):
                     my_called_today += 1
@@ -1251,7 +1331,8 @@ async def get_queue_counts(
         for r in scoped:
             st = r.get("call_status") or "Pending"
             ns = r.get("number_status") or ""
-            if ns == "Valid" and st in TO_CALL_STATUSES:
+            is_prior_dnc = bool(r.get("prior_dnc"))
+            if ns == "Valid" and st in TO_CALL_STATUSES and not is_prior_dnc:
                 to_call += 1
             if st == "Callback" or r.get("next_followup_at"):
                 callbacks += 1
@@ -1657,6 +1738,7 @@ async def assignments_overview(
                     "select": "id,lead_id,assigned_to,call_status,attempts,lead:leads!inner(campaign_id,coaching_center,school,grade,number_status)",
                 },
             )
+            prior_dnc_ids = await _get_prior_dnc_lead_ids(auth.token, phase_id)
             leads = [
                 {
                     "id": r["id"],
@@ -1669,6 +1751,7 @@ async def assignments_overview(
                     "call_status": r.get("call_status") or "Pending",
                     "attempts": r.get("attempts") or 0,
                     "assigned_to": r.get("assigned_to"),
+                    "prior_dnc": r.get("lead_id") is not None and int(r["lead_id"]) in prior_dnc_ids,
                 }
                 for r in raw_pl
             ]
@@ -1740,7 +1823,7 @@ async def assignments_overview(
             ns = r.get("number_status") or ""
             st = r.get("call_status") or "Pending"
             is_valid = ns == "Valid"
-            is_to_call = is_valid and st in TO_CALL_STATUSES
+            is_to_call = is_valid and st in TO_CALL_STATUSES and not bool(r.get("prior_dnc"))
             is_completed = st in COMPLETED_STATUSES
 
             if r.get("school"):
@@ -1820,7 +1903,7 @@ async def assignments_overview(
 
 def _build_phase_assignment_filter_params(body: AssignmentFilter) -> list[tuple[str, str]]:
     params: list[tuple[str, str]] = [
-        ("select", "id,lead:leads!inner(id)"),
+        ("select", "id,lead_id,lead:leads!inner(id)"),
         ("phase_id", f"eq.{body.phase_id}"),
     ]
     if body.scope == "unassigned":
@@ -1852,6 +1935,12 @@ async def preview_assignment_pool(
     try:
         if body.phase_id is not None:
             params = _build_phase_assignment_filter_params(body)
+            if body.pending_only:
+                rows = await sb.select_all(auth.token, "phase_leads", params)
+                prior_dnc_ids = await _get_prior_dnc_lead_ids(auth.token, body.phase_id)
+                if prior_dnc_ids:
+                    rows = [r for r in rows if int(r["lead_id"]) not in prior_dnc_ids]
+                return {"matching_count": len(rows)}
             params.extend([("limit", "1")])
             _, total = await sb.select(auth.token, "phase_leads", params, with_count=True)
             return {"matching_count": total or 0}
@@ -1875,6 +1964,10 @@ async def distribute_assignments(
             params = _build_phase_assignment_filter_params(body)
             params.append(("order", "id.asc"))
             rows = await sb.select_all(auth.token, "phase_leads", params)
+            if body.pending_only:
+                prior_dnc_ids = await _get_prior_dnc_lead_ids(auth.token, body.phase_id)
+                if prior_dnc_ids:
+                    rows = [r for r in rows if int(r["lead_id"]) not in prior_dnc_ids]
         else:
             params = _build_assignment_filter_params(body)
             params.append(("order", "id.asc"))
@@ -2865,6 +2958,87 @@ async def analytics_summary(
         raise _handle_sb_error(exc)
 
 
+# ── Call Script Notes (Admin Push -> Live Team Popup) ────────────────────────
+
+@app.get("/api/scripts")
+async def list_script_notes(auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+    try:
+        rows, _ = await sb.select(
+            auth.token,
+            "script_notes",
+            {"select": "*", "order": "is_pinned.desc,updated_at.desc", "limit": "50"},
+        )
+        return {"scripts": rows, "is_admin": auth.is_admin}
+    except SupabaseAPIError as exc:
+        raise _handle_sb_error(exc)
+
+
+@app.post("/api/scripts")
+async def push_script_note(
+    body: ScriptNoteUpsert,
+    auth: AuthContext = Depends(get_auth),
+) -> dict[str, Any]:
+    if not auth.is_admin:
+        raise HTTPException(status_code=403, detail="Only admins can push script notes")
+    payload = {
+        "title": body.title.strip() or "Call Script",
+        "content": body.content.strip(),
+        "phase_id": body.phase_id,
+        "is_pinned": body.is_pinned,
+        "updated_by": auth.user_id,
+    }
+    try:
+        if body.id is not None:
+            rows = await sb.update(auth.token, "script_notes", {"id": f"eq.{body.id}"}, payload)
+            if not rows:
+                raise HTTPException(status_code=404, detail="Script note not found")
+            saved = rows[0]
+        else:
+            # Upsert by scope: update existing pinned script for the same phase_id (or global NULL) if present
+            lookup_params: dict[str, str] = {"select": "id", "order": "updated_at.desc", "limit": "1"}
+            if body.phase_id is None:
+                lookup_params["phase_id"] = "is.null"
+            else:
+                lookup_params["phase_id"] = f"eq.{body.phase_id}"
+            existing, _ = await sb.select(auth.token, "script_notes", lookup_params)
+            if existing:
+                rows = await sb.update(auth.token, "script_notes", {"id": f"eq.{existing[0]['id']}"}, payload)
+                saved = rows[0] if rows else payload
+            else:
+                rows = await sb.insert(auth.token, "script_notes", payload)
+                saved = rows[0]
+
+        # If tied to a specific phase, keep call_phases.script_note in sync too
+        if body.phase_id is not None:
+            try:
+                await sb.update(
+                    auth.token,
+                    "call_phases",
+                    {"id": f"eq.{body.phase_id}"},
+                    {"script_note": payload["content"]},
+                )
+            except Exception:
+                pass
+
+        return {"script": saved}
+    except SupabaseAPIError as exc:
+        raise _handle_sb_error(exc)
+
+
+@app.delete("/api/scripts/{script_id}")
+async def delete_script_note(
+    script_id: int,
+    auth: AuthContext = Depends(get_auth),
+) -> dict[str, Any]:
+    if not auth.is_admin:
+        raise HTTPException(status_code=403, detail="Only admins can delete script notes")
+    try:
+        deleted = await sb.delete(auth.token, "script_notes", {"id": f"eq.{script_id}"})
+        return {"deleted": len(deleted)}
+    except SupabaseAPIError as exc:
+        raise _handle_sb_error(exc)
+
+
 # ── Real-Time Sync (HTTP for Vercel Serverless + WebSocket for Local) ─────────
 
 async def _fetch_sync_snapshot(token: str, user_id: str) -> dict[str, Any]:
@@ -2918,12 +3092,24 @@ async def _fetch_sync_snapshot(token: str, user_id: str) -> dict[str, Any]:
         },
     )
 
+    latest_script = None
+    try:
+        srows, _ = await sb.select(
+            token,
+            "script_notes",
+            {"select": "id,title,phase_id,updated_at", "order": "updated_at.desc", "limit": "1"},
+        )
+        latest_script = srows[0] if srows else None
+    except Exception:
+        latest_script = None
+
     return {
         "type": "sync",
         "devices": devices,
         "latest_call": latest_log,
         "incoming_lead": incoming_lead,
         "recent_commands": cmds,
+        "latest_script": latest_script,
         "server_time": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -2960,11 +3146,13 @@ async def live_sync_ws(websocket: WebSocket, token: str = Query(default="")):
                 devices = payload["devices"]
                 latest_log = payload["latest_call"]
                 cmds = payload["recent_commands"]
+                latest_script = payload.get("latest_script")
                 fp = str(
                     (
                         [(d["id"], d["effective_status"], d.get("battery_level"), d.get("selected_sim_slot"), d.get("is_default_dialer"), d.get("sim_slots")) for d in devices],
                         (latest_log["id"], latest_log["state"], latest_log["duration_seconds"], latest_log.get("ended_at")) if latest_log else None,
                         [(c["id"], c["status"], c.get("error_message")) for c in cmds],
+                        (latest_script["id"], latest_script.get("updated_at")) if latest_script else None,
                     )
                 )
                 if fp != last_fingerprint:

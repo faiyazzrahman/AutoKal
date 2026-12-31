@@ -106,8 +106,13 @@
         <button id="btn-ping-device" class="btn btn-ghost btn-xs" type="button" title="Ping paired phone">📡</button>
       </div>
 
-      <!-- Primary Actions, Smooth Theme Switch & Profile -->
+      <!-- Primary Actions, Script Note, Smooth Theme Switch & Profile -->
       <div class="topbar-right">
+        <button id="btn-script-note" class="btn btn-sm btn-outline script-trigger-btn" type="button" title="Open Call Script Note">
+          <span>📝</span>
+          <span class="script-btn-label">Script</span>
+          <span id="script-new-dot" class="script-new-dot hidden"></span>
+        </button>
         <button id="btn-manual-call" class="btn btn-sm btn-outline" type="button" title="Dial any custom phone number">
           ⌨ Manual Call
         </button>
@@ -364,7 +369,10 @@
             <div id="call-hud" class="call-hud state-idle">
               <div class="hud-top">
                 <span id="hud-state-badge" class="hud-badge">READY</span>
-                <span id="hud-timer" class="hud-timer">00:00</span>
+                <div style="display:flex;align-items:center;gap:8px">
+                  <button id="btn-hud-script" class="btn btn-ghost btn-xs" type="button" title="Pop open Call Script">📝 Script</button>
+                  <span id="hud-timer" class="hud-timer">00:00</span>
+                </div>
               </div>
               <div class="hud-identity">
                 <div id="hud-name" class="hud-name">Select a lead to call</div>
@@ -1164,6 +1172,63 @@
         </div>
       </div>
     </div>
+  </div>
+
+  <!-- Floating Draggable Glass Script Note Popup (Non-blocking while calling!) -->
+  <div id="script-popup" class="script-popup hidden" role="dialog" aria-label="Call Script Note">
+    <div id="script-popup-head" class="script-popup-head">
+      <div style="display:flex;align-items:center;gap:8px;min-width:0">
+        <span style="font-size:16px">📝</span>
+        <strong id="script-popup-heading" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Call Script</strong>
+        <span id="script-scope-badge" class="badge badge-phase">Global</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:4px">
+        <button id="btn-script-edit-toggle" class="btn btn-outline btn-xs hidden" type="button">✎ Push / Edit</button>
+        <button id="btn-script-close" class="modal-close" type="button" title="Close">✕</button>
+      </div>
+    </div>
+
+    <div id="script-popup-tabs" class="script-popup-tabs"></div>
+
+    <!-- Read View (Callers & Admins) -->
+    <div id="script-read-view" class="script-popup-body">
+      <div id="script-read-content" class="script-read-content">No call script pushed yet.</div>
+      <div class="script-popup-foot">
+        <span id="script-updated-meta" class="muted small"></span>
+        <div style="display:flex;gap:5px;align-items:center">
+          <button id="btn-script-font-dec" class="btn btn-ghost btn-xs" type="button" title="Smaller text">A-</button>
+          <button id="btn-script-font-inc" class="btn btn-ghost btn-xs" type="button" title="Larger text">A+</button>
+          <button id="btn-script-copy" class="btn btn-outline btn-xs" type="button">📋 Copy</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Admin Push / Edit View -->
+    <form id="script-edit-form" class="script-popup-body hidden">
+      <div class="form-row">
+        <div class="field">
+          <label>Script Title</label>
+          <input id="script-edit-title" type="text" required placeholder="e.g. Phase 2 Demo Class Script" />
+        </div>
+        <div class="field">
+          <label>Target Scope</label>
+          <select id="script-edit-scope">
+            <option value="">All Callers (Global Dashboard)</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label>Script Content (visible immediately to callers)</label>
+        <textarea id="script-edit-content" rows="8" placeholder="Write the greeting, pitch, fee details, or talking points here…"></textarea>
+      </div>
+      <div class="script-popup-foot">
+        <button id="btn-script-delete" class="btn btn-danger-ghost btn-xs hidden" type="button">🗑 Delete</button>
+        <div style="display:flex;gap:6px;margin-left:auto">
+          <button id="btn-script-cancel-edit" class="btn btn-ghost btn-xs" type="button">Cancel</button>
+          <button id="btn-script-push" class="btn btn-primary btn-sm" type="submit">🚀 Push Script</button>
+        </div>
+      </div>
+    </form>
   </div>
 
   <!-- Toast Container -->

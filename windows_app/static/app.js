@@ -19,6 +19,11 @@
     team: [],
     campaigns: [],
     phases: [],
+    scripts: [],
+    selectedScriptKey: "global",
+    scriptEditMode: false,
+    scriptFontSize: Number(localStorage.getItem("autokal_script_font") || 14),
+    lastSeenScriptStamp: localStorage.getItem("autokal_script_seen") || "",
     activePhaseId: localStorage.getItem("autokal_phase_id") ? Number(localStorage.getItem("autokal_phase_id")) : null,
     assignPhaseId: null,
     analyticsPhaseId: null,
@@ -392,6 +397,7 @@
       $("btn-import-demo").classList.toggle("hidden", !(isAdmin && state.demoCsvAvailable));
       if ($("sheet-tools-wrap")) $("sheet-tools-wrap").classList.toggle("hidden", !isAdmin);
       if ($("btn-dialer-new-phase")) $("btn-dialer-new-phase").classList.toggle("hidden", !isAdmin);
+      if ($("btn-script-edit-toggle")) $("btn-script-edit-toggle").classList.toggle("hidden", !isAdmin);
       if ($("btn-create-phase")) $("btn-create-phase").classList.toggle("hidden", !isAdmin);
       if ($("btn-bulk-add-phase")) $("btn-bulk-add-phase").classList.toggle("hidden", !isAdmin);
       if ($("btn-lead-add-phase")) $("btn-lead-add-phase").classList.toggle("hidden", !isAdmin);
@@ -417,7 +423,7 @@
       $("auth-screen").classList.add("hidden");
       $("app-shell").classList.remove("hidden");
 
-      await Promise.all([loadTeam(), loadFilters(), loadPhases(), loadDevices()]);
+      await Promise.all([loadTeam(), loadFilters(), loadPhases(), loadScripts(), loadDevices()]);
       await Promise.all([loadQueueCounts(), loadLeads()]);
       scheduleProactiveRefresh();
       connectWebSocket();
@@ -444,6 +450,7 @@
         $("ws-label").textContent = "Live Sync";
         renderDevices(msg.devices || []);
         handleLiveCallSync(msg.latest_call || null, msg.incoming_lead || null);
+        handleLiveScriptSync(msg.latest_script || null);
       } catch (_) {
         $("ws-indicator").className = "status-pill offline";
         $("ws-label").textContent = "Reconnecting…";
@@ -487,6 +494,7 @@
         if (msg.type === "sync") {
           renderDevices(msg.devices || []);
           handleLiveCallSync(msg.latest_call || null, msg.incoming_lead || null);
+          handleLiveScriptSync(msg.latest_script || null);
         }
       } catch (_) {}
     };
@@ -1827,6 +1835,206 @@
     } catch (_) {}
   }
 
+  // ── Call Script Note Popup (Admin Push -> Live Team Reader) ─────────────────
+
+  async function loadScripts() {
+    try {
+      const res = await api("/api/scripts");
+      state.scripts = res.scripts || [];
+      const newest = state.scripts[0];
+      if (newest && newest.updated_at && state.lastSeenScriptStamp && newest.updated_at > state.lastSeenScriptStamp) {
+        if ($("script-new-dot")) $("script-new-dot").classList.remove("hidden");
+      }
+      if ($("script-popup") && !$("script-popup").classList.contains("hidden")) {
+        renderScriptPopup();
+      }
+    } catch (_) {}
+  }
+
+  function handleLiveScriptSync(latest) {
+    if (!latest || !latest.updated_at) return;
+    const stamp = `${latest.id}:${latest.updated_at}`;
+    const currentTop = state.scripts[0];
+    const currentStamp = currentTop ? `${currentTop.id}:${currentTop.updated_at}` : "";
+    if (stamp !== currentStamp) {
+      loadScripts().then(() => {
+        if (state.lastSeenScriptStamp && latest.updated_at > state.lastSeenScriptStamp) {
+          if ($("script-new-dot")) $("script-new-dot").classList.remove("hidden");
+          if ($("script-popup") && $("script-popup").classList.contains("hidden")) {
+            toast(`📝 New call script pushed: ${latest.title || "Call Script"}`, "info");
+          }
+        }
+      });
+    }
+  }
+
+  function buildScriptCatalog() {
+    const items = [];
+    const seenPhaseIds = new Set();
+    for (const s of state.scripts || []) {
+      const isGlobal = s.phase_id == null;
+      const ph = !isGlobal ? state.phases.find((p) => Number(p.id) === Number(s.phase_id)) : null;
+      if (!isGlobal) seenPhaseIds.add(Number(s.phase_id));
+      items.push({
+        key: isGlobal ? "global" : `phase:${s.phase_id}`,
+        id: s.id,
+        phase_id: s.phase_id,
+        label: isGlobal ? `📌 ${s.title || "Team Script"}` : `P${ph ? ph.phase_number : s.phase_id} • ${s.title || ph?.name || "Phase Script"}`,
+        scopeLabel: isGlobal ? "Global" : `P${ph ? ph.phase_number : s.phase_id}`,
+        title: s.title || "Call Script",
+        content: s.content || "",
+        updated_at: s.updated_at || s.created_at || "",
+      });
+    }
+    // Also surface any call_phases.script_note that doesn't have a dedicated script_notes row yet
+    for (const p of state.phases || []) {
+      if (p.script_note && p.script_note.trim() && !seenPhaseIds.has(Number(p.id))) {
+        items.push({
+          key: `phase:${p.id}`,
+          id: null,
+          phase_id: Number(p.id),
+          label: `P${p.phase_number} • ${p.name}`,
+          scopeLabel: `P${p.phase_number}`,
+          title: `${p.name} Script`,
+          content: p.script_note,
+          updated_at: p.updated_at || "",
+        });
+      }
+    }
+    return items;
+  }
+
+  function renderScriptPopup() {
+    const catalog = buildScriptCatalog();
+    const tabsEl = $("script-popup-tabs");
+    const contentEl = $("script-read-content");
+    const headingEl = $("script-popup-heading");
+    const scopeEl = $("script-scope-badge");
+    const metaEl = $("script-updated-meta");
+
+    // Populate Admin scope dropdown
+    if ($("script-edit-scope")) {
+      const sel = $("script-edit-scope");
+      const cur = sel.value;
+      const phOpts = (state.phases || [])
+        .filter((p) => p.status !== "archived")
+        .map((p) => `<option value="${p.id}">P${p.phase_number} — ${escapeHtml(p.name)}</option>`)
+        .join("");
+      sel.innerHTML = '<option value="">All Callers (Global Dashboard)</option>' + phOpts;
+      sel.value = cur;
+    }
+
+    let active = catalog.find((c) => c.key === state.selectedScriptKey);
+    if (!active && state.activePhaseId) {
+      active = catalog.find((c) => c.key === `phase:${state.activePhaseId}`);
+    }
+    if (!active) active = catalog[0] || null;
+    if (active) state.selectedScriptKey = active.key;
+
+    if (tabsEl) {
+      tabsEl.innerHTML = catalog.length > 1
+        ? catalog
+            .map(
+              (item) =>
+                `<button type="button" class="q-pill ${active && item.key === active.key ? "active" : ""}" data-script-key="${escapeHtml(item.key)}">${escapeHtml(item.label)}</button>`
+            )
+            .join("")
+        : "";
+    }
+
+    if (active) {
+      headingEl.textContent = active.title;
+      scopeEl.textContent = active.scopeLabel;
+      contentEl.textContent = active.content || "Empty script.";
+      contentEl.style.fontSize = `${state.scriptFontSize}px`;
+      metaEl.textContent = active.updated_at ? `Updated ${new Date(active.updated_at).toLocaleString()}` : "Ready";
+    } else {
+      headingEl.textContent = "Call Script";
+      scopeEl.textContent = "Global";
+      contentEl.textContent = isAdminUser()
+        ? 'No call script pushed yet. Click "✎ Push / Edit" above to write a script for your team.'
+        : "No call script has been pushed by your Admin yet.";
+      contentEl.style.fontSize = `${state.scriptFontSize}px`;
+      metaEl.textContent = "";
+    }
+
+    // Sync view mode
+    $("script-read-view").classList.toggle("hidden", state.scriptEditMode);
+    $("script-edit-form").classList.toggle("hidden", !state.scriptEditMode);
+    if ($("btn-script-edit-toggle")) {
+      $("btn-script-edit-toggle").textContent = state.scriptEditMode ? "👁 Read View" : "✎ Push / Edit";
+    }
+  }
+
+  function openScriptPopup(startInEdit = false) {
+    const popup = $("script-popup");
+    if (!popup) return;
+    state.scriptEditMode = Boolean(startInEdit && isAdminUser());
+
+    // Default to current phase's script if available, otherwise global
+    const catalog = buildScriptCatalog();
+    if (state.activePhaseId && catalog.some((c) => c.key === `phase:${state.activePhaseId}`)) {
+      state.selectedScriptKey = `phase:${state.activePhaseId}`;
+    } else if (catalog.length) {
+      state.selectedScriptKey = catalog[0].key;
+    }
+
+    // Mark latest script as seen
+    const newest = state.scripts[0];
+    if (newest && newest.updated_at) {
+      state.lastSeenScriptStamp = newest.updated_at;
+      localStorage.setItem("autokal_script_seen", newest.updated_at);
+    }
+    if ($("script-new-dot")) $("script-new-dot").classList.add("hidden");
+
+    popup.classList.remove("hidden");
+    renderScriptPopup();
+    if (state.scriptEditMode) fillScriptEditorFromSelected();
+  }
+
+  function fillScriptEditorFromSelected() {
+    const catalog = buildScriptCatalog();
+    const active = catalog.find((c) => c.key === state.selectedScriptKey) || null;
+    $("script-edit-title").value = active ? active.title : "Call Script";
+    $("script-edit-scope").value = active && active.phase_id ? String(active.phase_id) : "";
+    $("script-edit-content").value = active ? active.content : "";
+    if ($("btn-script-delete")) {
+      $("btn-script-delete").classList.toggle("hidden", !(active && active.id));
+    }
+  }
+
+  async function handleScriptPushSubmit(e) {
+    e.preventDefault();
+    const title = $("script-edit-title").value.trim() || "Call Script";
+    const scopeVal = $("script-edit-scope").value;
+    const phaseId = scopeVal ? Number(scopeVal) : null;
+    const content = $("script-edit-content").value.trim();
+    if (!content) {
+      toast("Write some script text before pushing", "warn");
+      return;
+    }
+    $("btn-script-push").disabled = true;
+    try {
+      const res = await api("/api/scripts", {
+        method: "POST",
+        body: JSON.stringify({ title, content, phase_id: phaseId, is_pinned: true }),
+      });
+      state.selectedScriptKey = phaseId ? `phase:${phaseId}` : "global";
+      state.scriptEditMode = false;
+      if (res.script?.updated_at) {
+        state.lastSeenScriptStamp = res.script.updated_at;
+        localStorage.setItem("autokal_script_seen", res.script.updated_at);
+      }
+      await Promise.all([loadScripts(), loadPhases()]);
+      renderScriptPopup();
+      toast(`Script pushed live to ${phaseId ? "phase callers" : "all callers"}!`, "success");
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      $("btn-script-push").disabled = false;
+    }
+  }
+
   // ── Multi-Phase Calling Engine (Phases Switcher, View, Builder & Enrollment) ─
 
   async function loadPhases() {
@@ -2860,6 +3068,126 @@
         setMobilePane("inspector");
       }
     });
+
+    // Script Note Popup Events + Drag Support
+    const toggleScriptPopup = () => {
+      const pop = $("script-popup");
+      if (!pop) return;
+      if (pop.classList.contains("hidden")) openScriptPopup(false);
+      else pop.classList.add("hidden");
+    };
+    if ($("btn-script-note")) $("btn-script-note").onclick = toggleScriptPopup;
+    if ($("btn-hud-script")) $("btn-hud-script").onclick = toggleScriptPopup;
+    if ($("btn-script-close")) $("btn-script-close").onclick = () => $("script-popup").classList.add("hidden");
+
+    if ($("btn-script-edit-toggle")) {
+      $("btn-script-edit-toggle").onclick = () => {
+        state.scriptEditMode = !state.scriptEditMode;
+        if (state.scriptEditMode) fillScriptEditorFromSelected();
+        renderScriptPopup();
+      };
+    }
+    if ($("btn-script-cancel-edit")) {
+      $("btn-script-cancel-edit").onclick = () => {
+        state.scriptEditMode = false;
+        renderScriptPopup();
+      };
+    }
+    if ($("script-edit-scope")) {
+      $("script-edit-scope").onchange = () => {
+        const val = $("script-edit-scope").value;
+        const key = val ? `phase:${val}` : "global";
+        const found = buildScriptCatalog().find((c) => c.key === key);
+        if (found) {
+          $("script-edit-title").value = found.title;
+          $("script-edit-content").value = found.content;
+        }
+        if ($("btn-script-delete")) $("btn-script-delete").classList.toggle("hidden", !(found && found.id));
+      };
+    }
+    if ($("script-edit-form")) $("script-edit-form").onsubmit = handleScriptPushSubmit;
+    if ($("btn-script-delete")) {
+      $("btn-script-delete").onclick = async () => {
+        const found = buildScriptCatalog().find((c) => c.key === state.selectedScriptKey);
+        if (!found || !found.id) return;
+        if (!confirm(`Delete script "${found.title}"?`)) return;
+        try {
+          await api(`/api/scripts/${found.id}`, { method: "DELETE" });
+          state.scriptEditMode = false;
+          toast("Script note deleted", "info");
+          await loadScripts();
+          renderScriptPopup();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      };
+    }
+    if ($("script-popup-tabs")) {
+      $("script-popup-tabs").onclick = (e) => {
+        const btn = e.target.closest("[data-script-key]");
+        if (!btn) return;
+        state.selectedScriptKey = btn.dataset.scriptKey;
+        if (state.scriptEditMode) fillScriptEditorFromSelected();
+        renderScriptPopup();
+      };
+    }
+    if ($("btn-script-copy")) {
+      $("btn-script-copy").onclick = async () => {
+        try {
+          await navigator.clipboard.writeText($("script-read-content").textContent || "");
+          toast("Script copied to clipboard", "success");
+        } catch (_) {
+          toast("Could not copy script", "warn");
+        }
+      };
+    }
+    if ($("btn-script-font-inc")) {
+      $("btn-script-font-inc").onclick = () => {
+        state.scriptFontSize = Math.min(22, state.scriptFontSize + 1);
+        localStorage.setItem("autokal_script_font", String(state.scriptFontSize));
+        $("script-read-content").style.fontSize = `${state.scriptFontSize}px`;
+      };
+    }
+    if ($("btn-script-font-dec")) {
+      $("btn-script-font-dec").onclick = () => {
+        state.scriptFontSize = Math.max(12, state.scriptFontSize - 1);
+        localStorage.setItem("autokal_script_font", String(state.scriptFontSize));
+        $("script-read-content").style.fontSize = `${state.scriptFontSize}px`;
+      };
+    }
+    // Make floating script popup draggable by header on desktop
+    const spHead = $("script-popup-head");
+    const spBox = $("script-popup");
+    if (spHead && spBox) {
+      let dragOn = false;
+      let startX = 0, startY = 0, origLeft = 0, origTop = 0;
+      spHead.addEventListener("mousedown", (e) => {
+        if (e.target.closest("button")) return;
+        if (window.innerWidth <= 900) return;
+        dragOn = true;
+        const rect = spBox.getBoundingClientRect();
+        origLeft = rect.left;
+        origTop = rect.top;
+        startX = e.clientX;
+        startY = e.clientY;
+        spBox.style.right = "auto";
+        spBox.style.left = `${origLeft}px`;
+        spBox.style.top = `${origTop}px`;
+        document.body.style.userSelect = "none";
+      });
+      window.addEventListener("mousemove", (e) => {
+        if (!dragOn) return;
+        const nextL = Math.max(8, Math.min(window.innerWidth - 160, origLeft + (e.clientX - startX)));
+        const nextT = Math.max(8, Math.min(window.innerHeight - 80, origTop + (e.clientY - startY)));
+        spBox.style.left = `${nextL}px`;
+        spBox.style.top = `${nextT}px`;
+      });
+      window.addEventListener("mouseup", () => {
+        if (!dragOn) return;
+        dragOn = false;
+        document.body.style.userSelect = "";
+      });
+    }
 
     // Sheet Tools Dropdown Menu
     if ($("btn-sheet-tools") && $("sheet-tools-menu")) {

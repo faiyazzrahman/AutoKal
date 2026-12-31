@@ -611,8 +611,106 @@ def test_caller_sees_previous_phase_responses_and_strict_queue_scope(monkeypatch
         assert "dialer-resizer" in html
         assert "mobile-pane-tabs" in html
         assert "max-aspect-ratio" in css
+        assert "btn-script-note" in html
+        assert "script-popup" in html
     finally:
         app.dependency_overrides.pop(get_auth, None)
+
+
+def test_script_notes_admin_push_and_caller_read(monkeypatch):
+    """Verify admins can push script notes and callers can read them (but cannot push)."""
+    store = []
+
+    async def fake_select(token, table, params=None, with_count=False):
+        if table == "script_notes":
+            return list(store), len(store)
+        return [], 0
+
+    async def fake_insert(token, table, rows, chunk_size=200):
+        row = rows[0] if isinstance(rows, list) else rows
+        saved = {"id": 1, "updated_at": "2026-12-31T05:20:00+00:00", **row}
+        store.append(saved)
+        return [saved]
+
+    monkeypatch.setattr(sb, "select", fake_select)
+    monkeypatch.setattr(sb, "insert", fake_insert)
+
+    client = TestClient(app)
+    assert client.get("/api/scripts").status_code == 401
+    assert client.post("/api/scripts", json={"title": "Test", "content": "Hi"}).status_code == 401
+
+    # Admin pushes a script note
+    app.dependency_overrides[get_auth] = lambda: AuthContext(
+        token="admin-tok", user_id="admin-1", email="admin@example.com",
+        profile={"id": "admin-1", "role": "admin"},
+    )
+    try:
+        r_push = client.post("/api/scripts", json={"title": "Phase 2 Pitch", "content": "Hello from Diction Coaching!"})
+        assert r_push.status_code == 200
+        assert r_push.json()["script"]["title"] == "Phase 2 Pitch"
+        assert r_push.json()["script"]["content"] == "Hello from Diction Coaching!"
+    finally:
+        app.dependency_overrides.pop(get_auth, None)
+
+    # Caller can read pushed script, but gets 403 if trying to push
+    app.dependency_overrides[get_auth] = lambda: AuthContext(
+        token="caller-tok", user_id="caller-1", email="caller@example.com",
+        profile={"id": "caller-1", "role": "caller"},
+    )
+    try:
+        r_get = client.get("/api/scripts")
+        assert r_get.status_code == 200
+        assert r_get.json()["scripts"][0]["content"] == "Hello from Diction Coaching!"
+        assert r_get.json()["is_admin"] is False
+
+        r_forbid = client.post("/api/scripts", json={"title": "Hack", "content": "Nope"})
+        assert r_forbid.status_code == 403
+    finally:
+        app.dependency_overrides.pop(get_auth, None)
+
+
+def test_to_call_queue_excludes_prior_phase_dnc_statuses(monkeypatch):
+    """Verify Phase 2 To-Call list & queue-counts exclude Not Interested, Switched Off, Wrong Number, and Admitted from Phase 1."""
+    async def fake_select(token, table, params=None, with_count=False):
+        p = dict(params) if isinstance(params, list) else (params or {})
+        if table == "call_phases":
+            return [
+                {"id": 1, "name": "Phase 1", "phase_number": 1},
+                {"id": 2, "name": "Phase 2", "phase_number": 2},
+            ], 2
+        if table == "phase_leads" and p.get("phase_id") == "in.(1)":
+            # Leads 20 (Not Interested), 21 (Switched Off), 22 (Wrong Number) hit DNC in Phase 1
+            return [{"lead_id": 20}, {"lead_id": 21}, {"lead_id": 22}], 3
+        if table == "phase_leads" and p.get("phase_id") == "eq.2":
+            return [
+                {"id": 200, "phase_id": 2, "lead_id": 19, "assigned_to": None, "call_status": "Pending", "attempts": 0, "comment": "", "lead": {"id": 19, "name": "Good Lead", "number": "01700000001", "number_status": "Valid", "call_status": "Interested"}},
+                {"id": 201, "phase_id": 2, "lead_id": 20, "assigned_to": None, "call_status": "Pending", "attempts": 0, "comment": "", "lead": {"id": 20, "name": "Not Int Lead", "number": "01700000002", "number_status": "Valid", "call_status": "Not Interested"}},
+                {"id": 202, "phase_id": 2, "lead_id": 21, "assigned_to": None, "call_status": "Pending", "attempts": 0, "comment": "", "lead": {"id": 21, "name": "Off Lead", "number": "01700000003", "number_status": "Valid", "call_status": "Switched Off"}},
+                {"id": 203, "phase_id": 2, "lead_id": 22, "assigned_to": None, "call_status": "Pending", "attempts": 0, "comment": "", "lead": {"id": 22, "name": "Wrong Lead", "number": "01700000004", "number_status": "Valid", "call_status": "Wrong Number"}},
+            ], 4
+        return [], 0
+
+    monkeypatch.setattr(sb, "select", fake_select)
+    app.dependency_overrides[get_auth] = lambda: AuthContext(
+        token="admin-tok", user_id="admin-1", email="admin@example.com",
+        profile={"id": "admin-1", "role": "admin"},
+    )
+    try:
+        client = TestClient(app)
+
+        r_list = client.get("/api/leads?phase_id=2&queue_filter=to_call")
+        assert r_list.status_code == 200
+        assert r_list.json()["total"] == 1
+        assert [l["name"] for l in r_list.json()["leads"]] == ["Good Lead"]
+
+        r_cnt = client.get("/api/leads/queue-counts?phase_id=2")
+        assert r_cnt.status_code == 200
+        assert r_cnt.json()["to_call"] == 1
+        assert r_cnt.json()["all"] == 4
+    finally:
+        app.dependency_overrides.pop(get_auth, None)
+
+
 
 
 

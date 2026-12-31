@@ -177,3 +177,11 @@ class CallControlRequest(BaseModel):
 class CallLogWrapupUpdate(BaseModel):
     disposition: str = ""
     notes: str = ""
+
+
+class ScriptNoteUpsert(BaseModel):
+    id: int | None = None
+    title: str = Field(default="Call Script", min_length=1, max_length=160)
+    content: str = ""
+    phase_id: int | None = None
+    is_pinned: bool = True
