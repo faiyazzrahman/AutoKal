@@ -1282,6 +1282,19 @@ kbd {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  padding: 2px;
+  border-radius: 10px;
+  transition: box-shadow 0.2s ease, background 0.2s ease;
+}
+.chips-grid.needs-choice {
+  background: var(--red-soft);
+  box-shadow: 0 0 0 2px rgba(225, 29, 72, 0.35);
+  animation: shakeX 0.32s ease;
+}
+@keyframes shakeX {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-4px); }
+  75% { transform: translateX(4px); }
 }
 .chip {
   padding: 5px 10px;

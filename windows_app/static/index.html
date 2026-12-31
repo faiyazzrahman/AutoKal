@@ -413,10 +413,10 @@
 
             <!-- Streamlined Lead Inspector -->
             <div id="inspector-body" class="inspector-body hidden">
-              <!-- 1. Quick Call Disposition -->
+              <!-- 1. Quick Call Disposition (Required before saving a call) -->
               <div class="section-block">
                 <div class="section-label">
-                  <span>Call Disposition</span>
+                  <span>Call Disposition <span id="disposition-req-tag" class="badge badge-manual">Required</span></span>
                   <span id="inspector-active-phase-tag" class="badge badge-phase hidden"></span>
                 </div>
                 <div id="disposition-chips" class="chips-grid">
@@ -429,7 +429,9 @@
                   <button type="button" class="chip" data-status="Wrong Number">Wrong Number</button>
                   <button type="button" class="chip" data-status="Admitted">Admitted</button>
                   <button type="button" class="chip" data-status="Completed">Completed</button>
-                  <button type="button" class="chip" data-status="Pending">Pending</button>
+                </div>
+                <div id="disposition-error" class="small hidden" style="color:var(--red-text);font-weight:600">
+                  Select a call disposition response before saving.
                 </div>
               </div>
 

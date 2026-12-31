@@ -3,6 +3,17 @@
   "use strict";
 
   const PAGE_SIZE = 100;
+  const SAVED_DISPOSITIONS = new Set([
+    "Interested",
+    "Callback",
+    "No Answer",
+    "Switched Off",
+    "Busy",
+    "Not Interested",
+    "Wrong Number",
+    "Admitted",
+    "Completed",
+  ]);
   const state = {
     token: localStorage.getItem("autokal_token") || "",
     refreshToken: localStorage.getItem("autokal_refresh") || "",
@@ -1428,7 +1439,7 @@
       $("edit-followup").value = "";
     }
 
-    state.activeDisposition = lead.call_status || "Pending";
+    state.activeDisposition = SAVED_DISPOSITIONS.has(lead.call_status) ? lead.call_status : "";
     syncDispositionChips();
     updateNumberPreview();
   }
@@ -1492,6 +1503,21 @@
     document.querySelectorAll("#disposition-chips .chip").forEach((chip) => {
       chip.classList.toggle("active", chip.dataset.status === state.activeDisposition);
     });
+    const hasChoice = SAVED_DISPOSITIONS.has(state.activeDisposition);
+    const reqTag = $("disposition-req-tag");
+    if (reqTag) {
+      if (hasChoice) {
+        reqTag.textContent = state.activeDisposition === "Callback" ? "→ Callbacks" : "→ Done";
+        reqTag.className = `badge ${state.activeDisposition === "Callback" ? "badge-manual" : "badge-valid"}`;
+      } else {
+        reqTag.textContent = "Required";
+        reqTag.className = "badge badge-manual";
+      }
+    }
+    if (hasChoice) {
+      if ($("disposition-chips")) $("disposition-chips").classList.remove("needs-choice");
+      if ($("disposition-error")) $("disposition-error").classList.add("hidden");
+    }
   }
 
   function updateNumberPreview() {
@@ -1505,18 +1531,36 @@
     const lead = getSelectedLead();
     if (!lead) return;
     const followupVal = $("edit-followup").value;
+    const enteredNumber = $("edit-number").value.trim();
+    const isFixingBrokenNumber = lead.number_status !== "Valid" && enteredNumber !== (lead.number || lead.number_raw || "");
+    const hasDisposition = SAVED_DISPOSITIONS.has(state.activeDisposition);
+
+    if (!hasDisposition && !isFixingBrokenNumber) {
+      const chipsEl = $("disposition-chips");
+      if (chipsEl) {
+        chipsEl.classList.remove("needs-choice");
+        void chipsEl.offsetWidth;
+        chipsEl.classList.add("needs-choice");
+        chipsEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+      if ($("disposition-error")) $("disposition-error").classList.remove("hidden");
+      toast("Select a call disposition response before saving!", "warn");
+      return;
+    }
+
+    const finalStatus = hasDisposition ? state.activeDisposition : (lead.call_status || "Pending");
     const payload = {
       phase_id: state.activePhaseId || null,
       name: $("edit-name").value.trim(),
       contact_type: $("edit-contact-type").value,
-      number: $("edit-number").value.trim(),
-      number_raw: $("edit-number").value.trim(),
+      number: enteredNumber,
+      number_raw: enteredNumber,
       coaching_center: $("edit-coaching").value.trim(),
       school: $("edit-school").value.trim(),
       grade: $("edit-grade").value.trim(),
       group_name: $("edit-group").value.trim(),
       comment: $("edit-comment").value.trim(),
-      call_status: state.activeDisposition,
+      call_status: finalStatus,
       next_followup_at: followupVal ? new Date(followupVal).toISOString() : "",
     };
     if (isAdminUser() && $("edit-assignee")) {
@@ -1527,14 +1571,61 @@
         method: "PATCH",
         body: JSON.stringify(payload),
       });
-      replaceLeadInState(res.lead);
+      const updated = res.lead;
+      const oldIdx = state.leads.findIndex((l) => l.id === lead.id);
+      const movedToCallbacks = updated.call_status === "Callback" || Boolean(updated.next_followup_at);
+
+      // Remove lead from active queue list if saving moved it out of the current queue view
+      const leavesToCall = state.queueFilter === "to_call" && SAVED_DISPOSITIONS.has(updated.call_status);
+      const leavesCallbacks = state.queueFilter === "callbacks" && !movedToCallbacks;
+      const leavesNeedsFix = state.queueFilter === "needs_fix" && updated.number_status === "Valid";
+      const removedFromList = leavesToCall || leavesCallbacks || leavesNeedsFix;
+
+      if (removedFromList) {
+        state.leads = state.leads.filter((l) => l.id !== lead.id);
+        state.checkedIds.delete(lead.id);
+        state.totalLeads = Math.max(0, state.totalLeads - 1);
+      } else {
+        replaceLeadInState(updated);
+      }
+
       renderLeadsTable();
-      populateInspector(res.lead);
-      updateHudForLead(res.lead);
-      loadLeadPhaseJourney(lead.id);
+      updateBulkBar();
       loadQueueCounts();
       loadPhases();
-      toast("Lead updated", "success");
+
+      if (hasDisposition) {
+        toast(
+          movedToCallbacks ? `Saved (${updated.call_status}) → moved to Callbacks` : `Saved (${updated.call_status}) → moved to Done`,
+          "success"
+        );
+      } else {
+        toast("Lead number updated", "success");
+      }
+
+      if (removedFromList) {
+        // Auto-select the next lead sliding into the same slot
+        const nextLead = state.leads[Math.min(Math.max(0, oldIdx), state.leads.length - 1)] || null;
+        if (nextLead) {
+          selectLead(nextLead.id);
+          if (advanceNext && state.autoDial && nextLead.number_status === "Valid" && nextLead.number) {
+            await dialSelectedLead(nextLead);
+          }
+        } else {
+          state.selectedLeadId = null;
+          $("inspector-body").classList.add("hidden");
+          $("inspector-empty").classList.remove("hidden");
+          if ($("inspector-prev-handoff")) $("inspector-prev-handoff").classList.add("hidden");
+          if ($("inspector-dnc-warning")) $("inspector-dnc-warning").classList.add("hidden");
+          updateHudForLead(null);
+          if (advanceNext) toast("Queue cleared on this page!", "info");
+        }
+        return;
+      }
+
+      populateInspector(updated);
+      updateHudForLead(updated);
+      loadLeadPhaseJourney(lead.id);
 
       if (advanceNext) {
         if (state.autoDial) {
@@ -3554,6 +3645,10 @@
         if (mode === "1h") d.setHours(d.getHours() + 1);
         if (mode === "tomorrow") { d.setDate(d.getDate() + 1); d.setHours(10, 0, 0, 0); }
         $("edit-followup").value = new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+        if (!SAVED_DISPOSITIONS.has(state.activeDisposition)) {
+          state.activeDisposition = "Callback";
+          syncDispositionChips();
+        }
       };
     });
 

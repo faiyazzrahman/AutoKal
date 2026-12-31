@@ -148,8 +148,17 @@ def _compute_device_online(device: dict[str, Any]) -> dict[str, Any]:
     return enriched
 
 
-TO_CALL_STATUSES = ("Pending", "No Answer", "Callback", "Calling")
-COMPLETED_STATUSES = ("Interested", "Admitted", "Not Interested", "Wrong Number", "Completed", "Switched Off", "Busy")
+TO_CALL_STATUSES = ("Pending", "Calling")
+COMPLETED_STATUSES = (
+    "Interested",
+    "Admitted",
+    "Not Interested",
+    "Wrong Number",
+    "Completed",
+    "Switched Off",
+    "Busy",
+    "No Answer",
+)
 NEEDS_FIX_NUMBER_STATUSES = ("Manual Input Needed", "Missing", "Invalid")
 DNC_STATUSES = ("Admitted", "Wrong Number", "Not Interested", "Switched Off")
 
