@@ -3,6 +3,79 @@
   "use strict";
 
   const PAGE_SIZE = 100;
+  const BOOT_CACHE_KEY = "autokal_boot_cache_v1";
+  const memCache = {
+    leads: new Map(),      // qs -> { ts, leads, total }
+    journey: new Map(),    // leadId -> { ts, data }
+    history: new Map(),    // leadId -> { ts, logs }
+    analytics: new Map(),  // phaseKey -> { ts, data }
+  };
+
+  function clearClientCaches(includePersistent = false) {
+    memCache.leads.clear();
+    memCache.journey.clear();
+    memCache.history.clear();
+    memCache.analytics.clear();
+    if (includePersistent) {
+      try { localStorage.removeItem(BOOT_CACHE_KEY); } catch (_) {}
+    }
+  }
+
+  function parseJwtSub(token) {
+    try {
+      const part = String(token || "").split(".")[1];
+      if (!part) return "";
+      const b64 = part.replace(/-/g, "+").replace(/_/g, "/");
+      const pad = "=".repeat((4 - (b64.length % 4)) % 4);
+      const payload = JSON.parse(atob(b64 + pad));
+      return payload && payload.sub ? String(payload.sub) : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function saveBootSnapshot(payload) {
+    try {
+      const uid = payload?.me?.user_id || parseJwtSub(state.token);
+      if (!uid) return;
+      const compact = {
+        uid,
+        savedAt: Date.now(),
+        me: payload.me,
+        health: payload.health,
+        active_phase_id: payload.active_phase_id ?? state.activePhaseId,
+        team: payload.team || state.team,
+        filters: payload.filters,
+        phases: payload.phases || state.phases,
+        scripts: payload.scripts || state.scripts,
+        devices: payload.devices || state.devices,
+        queue_counts: payload.queue_counts || state.queueCounts,
+        leads_page: payload.leads_page
+          ? {
+              total: payload.leads_page.total || 0,
+              leads: (payload.leads_page.leads || []).slice(0, PAGE_SIZE),
+            }
+          : { total: state.totalLeads, leads: state.leads.slice(0, PAGE_SIZE) },
+      };
+      localStorage.setItem(BOOT_CACHE_KEY, JSON.stringify(compact));
+    } catch (_) {}
+  }
+
+  function loadBootSnapshot() {
+    try {
+      const raw = localStorage.getItem(BOOT_CACHE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      const curUid = parseJwtSub(state.token);
+      if (!parsed || !parsed.uid || (curUid && parsed.uid !== curUid)) return null;
+      // Ignore snapshots older than 24 hours
+      if (Date.now() - (parsed.savedAt || 0) > 24 * 60 * 60 * 1000) return null;
+      return parsed;
+    } catch (_) {
+      return null;
+    }
+  }
+
   const SAVED_DISPOSITIONS = new Set([
     "Interested",
     "Callback",
@@ -209,6 +282,10 @@
       throw new Error(detail);
     }
     if (responseType === "blob") return resp.blob();
+    const method = String(fetchOptions.method || "GET").toUpperCase();
+    if (["POST", "PATCH", "PUT", "DELETE"].includes(method) && !path.startsWith("/api/auth/") && !path.includes("/preview")) {
+      clearClientCaches(false);
+    }
     const ct = resp.headers.get("content-type") || "";
     if (ct.includes("application/json")) return resp.json();
     return resp.text();
@@ -295,6 +372,7 @@
     state.profile = null;
     localStorage.removeItem("autokal_token");
     localStorage.removeItem("autokal_refresh");
+    clearClientCaches(true);
     if (state.refreshTimer) {
       clearTimeout(state.refreshTimer);
       state.refreshTimer = null;
@@ -370,79 +448,239 @@
     }
   }
 
-  async function enterApp() {
-    try {
-      const [me, health] = await Promise.all([
-        api("/api/auth/me"),
-        fetch("/api/health").then((r) => (r.ok ? r.json() : {})).catch(() => ({})),
-      ]);
-      state.profile = me.profile;
-      state.demoCsvAvailable = Boolean(health.demo_csv_available);
-      $("user-name").textContent = me.profile?.full_name || me.email;
-      $("user-role").textContent = me.profile?.role || "caller";
-      if ($("setup-banner-email")) $("setup-banner-email").textContent = me.email || "your email";
+  function applyTeamData(members) {
+    state.team = members || [];
+    const assigneeSel = $("filter-assignee");
+    if (assigneeSel) {
+      const current = assigneeSel.value;
+      assigneeSel.innerHTML =
+        '<option value="">All Callers</option><option value="mine">Assigned to Me</option><option value="unassigned">Unassigned Pool</option>' +
+        state.team
+          .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.full_name || m.email)}</option>`)
+          .join("");
+      assigneeSel.value = current;
+    }
+    if ($("edit-assignee")) {
+      const curEdit = $("edit-assignee").value;
+      $("edit-assignee").innerHTML =
+        '<option value="">Unassigned Pool</option>' +
+        state.team
+          .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.full_name || m.email)} (${m.role})</option>`)
+          .join("");
+      $("edit-assignee").value = curEdit;
+    }
+    if ($("csv-assign-caller")) {
+      $("csv-assign-caller").innerHTML = state.team
+        .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.full_name || m.email)} (${m.role})</option>`)
+        .join("");
+    }
+  }
 
-      const isAdmin = me.profile?.role === "admin";
-      // Role-tailored navigation & clean workspace
-      $("nav-label-dialer").textContent = isAdmin ? "Dialer & Leads" : "My Calls";
-      $("nav-label-analytics").textContent = isAdmin ? "Live Analytics" : "My Progress";
-      $("nav-icon-team").textContent = isAdmin ? "👥" : "📱";
-      $("nav-label-team").textContent = isAdmin ? "Team & Devices" : "Phone Setup";
-      if ($("team-view-title")) {
-        $("team-view-title").textContent = isAdmin ? "Team & Paired Android SIM Devices" : "Android Phone Setup";
-        $("team-view-subtitle").textContent = isAdmin
-          ? "Manage caller accounts, lead assignment roles, and connected Android caller phones."
-          : "Pair your Android SIM phone to make calls and answer call-backs directly from your browser.";
+  function applyFiltersData(f) {
+    if (!f) return;
+    state.campaigns = f.campaigns || [];
+    state.cachedFilters = {
+      schools: f.schools || [],
+      grades: f.grades || [],
+      coaching_centers: f.coaching_centers || [],
+      groups: f.groups || [],
+    };
+    if ($("filter-campaign")) {
+      const sel = $("filter-campaign");
+      const cur = sel.value;
+      sel.innerHTML =
+        '<option value="">All Sheets / Batches</option>' +
+        state.campaigns.map((c) => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join("");
+      sel.value = cur;
+    }
+    fillSelect($("filter-coaching"), f.coaching_centers, "All Coaching Centers");
+    fillSelect($("filter-school"), f.schools, "All Schools");
+    fillSelect($("filter-grade"), f.grades, "All Classes");
+    fillSelect($("filter-group"), f.groups, "All Groups");
+  }
+
+  function applyQueueCountsData(c) {
+    if (!c) return;
+    state.queueCounts = c;
+    $("q-cnt-to-call").textContent = String(c.to_call || 0);
+    $("q-cnt-callbacks").textContent = String(c.callbacks || 0);
+    $("q-cnt-completed").textContent = String(c.completed || 0);
+    $("q-cnt-fix").textContent = String(c.needs_fix || 0);
+    $("q-cnt-all").textContent = String(c.all || 0);
+    $("nav-count-leads").textContent = String(isAdminUser() ? (c.all || 0) : (c.to_call || 0));
+    if ($("nav-count-followups")) $("nav-count-followups").textContent = String(c.callbacks || 0);
+    if ($("nav-count-unassigned")) $("nav-count-unassigned").textContent = String(c.unassigned_total || 0);
+    if ($("scope-cnt-unassigned")) $("scope-cnt-unassigned").textContent = String(c.unassigned_total || 0);
+
+    if (!isAdminUser()) {
+      const total = c.all || 0;
+      const done = c.completed || 0;
+      const pct = total ? Math.round((done / total) * 100) : 0;
+      $("caller-progress-text").textContent = `${done}/${total} done • ${c.my_called_today || 0} today`;
+      $("caller-progress-fill").style.width = `${pct}%`;
+    }
+  }
+
+  function applyPhasesData(phasesList) {
+    state.phases = phasesList || [];
+    const isAdmin = isAdminUser();
+    const myAssignedPhases = state.phases.filter((p) => p.status !== "archived" && (isAdmin || (p.total || 0) > 0));
+    if (state.activePhaseId && !myAssignedPhases.some((p) => Number(p.id) === Number(state.activePhaseId))) {
+      state.activePhaseId = null;
+      localStorage.removeItem("autokal_phase_id");
+    }
+    if (!isAdmin && !state.activePhaseId && myAssignedPhases.length) {
+      const preferred = myAssignedPhases.find((p) => p.status === "active" && (p.to_call || 0) > 0)
+        || myAssignedPhases.find((p) => p.status === "active")
+        || myAssignedPhases[0];
+      if (preferred) {
+        state.activePhaseId = Number(preferred.id);
+        localStorage.setItem("autokal_phase_id", String(state.activePhaseId));
       }
+    }
+    const activeCount = myAssignedPhases.filter((p) => p.status === "active").length;
+    if ($("nav-count-phases")) $("nav-count-phases").textContent = String(activeCount || myAssignedPhases.length);
+    renderDialerPhasePills();
+    syncPhaseDropdowns();
+    renderActivePhaseScript();
+  }
 
-      $("nav-assign").classList.toggle("hidden", !isAdmin);
-      $("admin-scope-pills").classList.toggle("hidden", !isAdmin);
-      $("caller-progress-wrap").classList.toggle("hidden", isAdmin);
-      $("filter-assignee").classList.toggle("hidden", !isAdmin);
-      $("th-assignee").classList.toggle("hidden", !isAdmin);
-      $("edit-assignee-wrap").classList.toggle("hidden", !isAdmin);
-      $("btn-import-csv").classList.toggle("hidden", !isAdmin);
-      $("btn-quick-assign-tab").classList.toggle("hidden", !isAdmin);
-      $("btn-export-csv").classList.toggle("hidden", !isAdmin);
-      $("btn-export-xls").classList.toggle("hidden", !isAdmin);
-      $("btn-import-demo").classList.toggle("hidden", !(isAdmin && state.demoCsvAvailable));
-      if ($("sheet-tools-wrap")) $("sheet-tools-wrap").classList.toggle("hidden", !isAdmin);
-      if ($("btn-dialer-new-phase")) $("btn-dialer-new-phase").classList.toggle("hidden", !isAdmin);
-      if ($("btn-script-edit-toggle")) $("btn-script-edit-toggle").classList.toggle("hidden", !isAdmin);
-      if ($("btn-create-phase")) $("btn-create-phase").classList.toggle("hidden", !isAdmin);
-      if ($("btn-bulk-add-phase")) $("btn-bulk-add-phase").classList.toggle("hidden", !isAdmin);
-      if ($("btn-lead-add-phase")) $("btn-lead-add-phase").classList.toggle("hidden", !isAdmin);
-      if ($("csv-phase-wrap")) $("csv-phase-wrap").classList.toggle("hidden", !isAdmin);
-      $("btn-bulk-assign").classList.toggle("hidden", !isAdmin);
-      $("btn-bulk-export-xls").classList.toggle("hidden", !isAdmin);
-      $("btn-bulk-delete").classList.toggle("hidden", !isAdmin);
-      $("csv-assign-wrap").classList.toggle("hidden", !isAdmin);
-      if ($("btn-add-member")) $("btn-add-member").classList.toggle("hidden", !isAdmin);
-      if ($("team-members-panel")) $("team-members-panel").classList.toggle("hidden", !isAdmin);
+  function applyBootstrapPayload(data, isFromCache = false) {
+    const me = data.me || {};
+    const health = data.health || {};
+    state.profile = me.profile || state.profile;
+    state.demoCsvAvailable = Boolean(health.demo_csv_available);
+    $("user-name").textContent = me.profile?.full_name || me.email || "Caller";
+    $("user-role").textContent = me.profile?.role || "caller";
+    if ($("setup-banner-email")) $("setup-banner-email").textContent = me.email || "your email";
 
-      // Keep extra filters collapsed by default for a calm, decluttered workspace
+    const isAdmin = me.profile?.role === "admin";
+    $("nav-label-dialer").textContent = isAdmin ? "Dialer & Leads" : "My Calls";
+    $("nav-label-analytics").textContent = isAdmin ? "Live Analytics" : "My Progress";
+    $("nav-icon-team").textContent = isAdmin ? "👥" : "📱";
+    $("nav-label-team").textContent = isAdmin ? "Team & Devices" : "Phone Setup";
+    if ($("team-view-title")) {
+      $("team-view-title").textContent = isAdmin ? "Team & Paired Android SIM Devices" : "Android Phone Setup";
+      $("team-view-subtitle").textContent = isAdmin
+        ? "Manage caller accounts, lead assignment roles, and connected Android caller phones."
+        : "Pair your Android SIM phone to make calls and answer call-backs directly from your browser.";
+    }
+
+    $("nav-assign").classList.toggle("hidden", !isAdmin);
+    $("admin-scope-pills").classList.toggle("hidden", !isAdmin);
+    $("caller-progress-wrap").classList.toggle("hidden", isAdmin);
+    $("filter-assignee").classList.toggle("hidden", !isAdmin);
+    $("th-assignee").classList.toggle("hidden", !isAdmin);
+    $("edit-assignee-wrap").classList.toggle("hidden", !isAdmin);
+    $("btn-import-csv").classList.toggle("hidden", !isAdmin);
+    $("btn-quick-assign-tab").classList.toggle("hidden", !isAdmin);
+    $("btn-export-csv").classList.toggle("hidden", !isAdmin);
+    $("btn-export-xls").classList.toggle("hidden", !isAdmin);
+    $("btn-import-demo").classList.toggle("hidden", !(isAdmin && state.demoCsvAvailable));
+    if ($("sheet-tools-wrap")) $("sheet-tools-wrap").classList.toggle("hidden", !isAdmin);
+    if ($("btn-dialer-new-phase")) $("btn-dialer-new-phase").classList.toggle("hidden", !isAdmin);
+    if ($("btn-script-edit-toggle")) $("btn-script-edit-toggle").classList.toggle("hidden", !isAdmin);
+    if ($("btn-create-phase")) $("btn-create-phase").classList.toggle("hidden", !isAdmin);
+    if ($("btn-bulk-add-phase")) $("btn-bulk-add-phase").classList.toggle("hidden", !isAdmin);
+    if ($("btn-lead-add-phase")) $("btn-lead-add-phase").classList.toggle("hidden", !isAdmin);
+    if ($("csv-phase-wrap")) $("csv-phase-wrap").classList.toggle("hidden", !isAdmin);
+    $("btn-bulk-assign").classList.toggle("hidden", !isAdmin);
+    $("btn-bulk-export-xls").classList.toggle("hidden", !isAdmin);
+    $("btn-bulk-delete").classList.toggle("hidden", !isAdmin);
+    $("csv-assign-wrap").classList.toggle("hidden", !isAdmin);
+    if ($("btn-add-member")) $("btn-add-member").classList.toggle("hidden", !isAdmin);
+    if ($("team-members-panel")) $("team-members-panel").classList.toggle("hidden", !isAdmin);
+
+    if (isFromCache) {
       state.filtersOpen = false;
       $("filters-bar").classList.add("hidden");
       $("btn-toggle-filters").classList.remove("active");
-
-      // Default to "To Call" queue so callers immediately see only numbers they need to dial
       state.queueFilter = "to_call";
       state.adminScope = "";
       syncQueuePillsUI();
       syncAdminScopeUI();
+    }
 
-      $("auth-screen").classList.add("hidden");
-      $("app-shell").classList.remove("hidden");
+    if (data.active_phase_id !== undefined) {
+      state.activePhaseId = data.active_phase_id ? Number(data.active_phase_id) : null;
+      if (state.activePhaseId) localStorage.setItem("autokal_phase_id", String(state.activePhaseId));
+      else localStorage.removeItem("autokal_phase_id");
+    }
 
-      await Promise.all([loadTeam(), loadFilters(), loadPhases(), loadScripts(), loadDevices()]);
-      await Promise.all([loadQueueCounts(), loadLeads()]);
+    applyTeamData(data.team || []);
+    applyFiltersData(data.filters);
+    applyPhasesData(data.phases || []);
+    state.scripts = data.scripts || [];
+    const newestScript = state.scripts[0];
+    if (newestScript && newestScript.updated_at && state.lastSeenScriptStamp && newestScript.updated_at > state.lastSeenScriptStamp) {
+      if ($("script-new-dot")) $("script-new-dot").classList.remove("hidden");
+    }
+    renderDevices(data.devices || []);
+    applyQueueCountsData(data.queue_counts);
+
+    $("auth-screen").classList.add("hidden");
+    $("app-shell").classList.remove("hidden");
+
+    if (data.leads_page) {
+      state.leads = data.leads_page.leads || [];
+      state.totalLeads = data.leads_page.total || 0;
+      const cacheQs = currentFilterQuery();
+      cacheQs.set("limit", String(PAGE_SIZE));
+      cacheQs.set("offset", String(state.page * PAGE_SIZE));
+      if (!isFromCache) {
+        memCache.leads.set(cacheQs.toString(), { ts: Date.now(), leads: state.leads, total: state.totalLeads });
+      }
+      renderLeadsTable();
+      updateBulkBar();
+      const sel = getSelectedLead();
+      if (sel) {
+        populateInspector(sel);
+        if (!isFromCache) {
+          loadLeadCallHistory(sel.id);
+          loadLeadPhaseJourney(sel.id);
+        }
+      } else if (state.leads.length) {
+        if (isFromCache) {
+          state.selectedLeadId = state.leads[0].id;
+          populateInspector(state.leads[0]);
+          updateHudForLead(state.leads[0]);
+        } else {
+          selectLead(state.leads[0].id);
+        }
+      } else {
+        state.selectedLeadId = null;
+        $("inspector-body").classList.add("hidden");
+        $("inspector-empty").classList.remove("hidden");
+        updateHudForLead(null);
+      }
+    }
+  }
+
+  async function enterApp() {
+    // 1. INSTANT HYDRATION (< 20ms): Render last cached workspace snapshot immediately!
+    const cachedBoot = loadBootSnapshot();
+    let hydratedFromCache = false;
+    if (cachedBoot && cachedBoot.me?.profile) {
+      applyBootstrapPayload(cachedBoot, true);
+      hydratedFromCache = true;
+    }
+
+    // 2. SINGLE-ROUNDTRIP FRESH SYNC (/api/bootstrap): Revalidate everything in parallel!
+    try {
+      const qs = new URLSearchParams({
+        queue_filter: state.queueFilter || "to_call",
+        limit: String(PAGE_SIZE),
+      });
+      if (state.activePhaseId) qs.set("phase_id", String(state.activePhaseId));
+      const boot = await api(`/api/bootstrap?${qs.toString()}`);
+      applyBootstrapPayload(boot, !hydratedFromCache);
+      saveBootSnapshot(boot);
       scheduleProactiveRefresh();
       connectWebSocket();
     } catch (err) {
-      // Only sign out if tokens were explicitly invalidated; keep session on transient network errors
       if (!state.token && !state.refreshToken) {
         showAuth();
-      } else {
+      } else if (!hydratedFromCache) {
         toast("Reconnecting to server…", "warn");
         setTimeout(() => { if (state.token || state.refreshToken) enterApp(); }, 4000);
       }
@@ -455,6 +693,8 @@
     if (state.httpSyncTimer) return;
     const poll = async () => {
       if (!state.token) return;
+      // Save bandwidth & CPU when tab is hidden unless an active call is running
+      if (document.hidden && !state.activeCall) return;
       try {
         const msg = await api("/api/sync");
         $("ws-indicator").className = "status-pill online";
@@ -1180,14 +1420,15 @@
     sel.value = current;
   }
 
-  async function loadLeads() {
+  async function loadLeads(forceFresh = false) {
     const params = currentFilterQuery();
     params.set("limit", String(PAGE_SIZE));
     params.set("offset", String(state.page * PAGE_SIZE));
-    try {
-      const res = await api(`/api/leads?${params.toString()}`);
-      state.leads = res.leads || [];
-      state.totalLeads = res.total || 0;
+    const cacheKey = params.toString();
+
+    const applyLeadsRes = (leadsArr, totalNum, fromCache = false) => {
+      state.leads = leadsArr || [];
+      state.totalLeads = totalNum || 0;
       renderLeadsTable();
       updateBulkBar();
 
@@ -1195,7 +1436,13 @@
       if (sel) {
         populateInspector(sel);
       } else if (state.leads.length) {
-        selectLead(state.leads[0].id);
+        if (fromCache) {
+          state.selectedLeadId = state.leads[0].id;
+          populateInspector(state.leads[0]);
+          updateHudForLead(state.leads[0]);
+        } else {
+          selectLead(state.leads[0].id);
+        }
       } else {
         state.selectedLeadId = null;
         $("inspector-body").classList.add("hidden");
@@ -1204,8 +1451,33 @@
         if ($("inspector-dnc-warning")) $("inspector-dnc-warning").classList.add("hidden");
         updateHudForLead(null);
       }
+    };
+
+    // Stale-While-Revalidate: show cached list in 0ms while silently fetching fresh rows
+    const cached = !forceFresh ? memCache.leads.get(cacheKey) : null;
+    if (cached && Date.now() - cached.ts < 60000) {
+      applyLeadsRes(cached.leads, cached.total, true);
+    }
+
+    try {
+      const res = await api(`/api/leads?${cacheKey}`);
+      const freshLeads = res.leads || [];
+      const freshTotal = res.total || 0;
+      memCache.leads.set(cacheKey, { ts: Date.now(), leads: freshLeads, total: freshTotal });
+      if (memCache.leads.size > 25) {
+        const firstKey = memCache.leads.keys().next().value;
+        memCache.leads.delete(firstKey);
+      }
+      applyLeadsRes(freshLeads, freshTotal, false);
+      if (state.page === 0 && state.queueFilter === "to_call" && !$("filter-search").value.trim()) {
+        saveBootSnapshot({
+          me: { user_id: state.profile?.id, email: state.profile?.email, profile: state.profile },
+          health: { demo_csv_available: state.demoCsvAvailable },
+          leads_page: { leads: freshLeads, total: freshTotal },
+        });
+      }
     } catch (err) {
-      toast(err.message, "error");
+      if (!cached) toast(err.message, "error");
     }
   }
 
@@ -1328,6 +1600,24 @@
     $("btn-next-page").disabled = end >= state.totalLeads;
   }
 
+  function prefetchNextRowDetails(currentLeadId) {
+    const idx = state.leads.findIndex((l) => l.id === currentLeadId);
+    const next = idx >= 0 ? state.leads[idx + 1] : null;
+    if (!next) return;
+    setTimeout(() => {
+      if (!memCache.journey.has(next.id)) {
+        api(`/api/leads/${next.id}/phases`)
+          .then((res) => memCache.journey.set(next.id, { ts: Date.now(), data: res }))
+          .catch(() => {});
+      }
+      if (!memCache.history.has(next.id)) {
+        api(`/api/calls/logs?lead_id=${next.id}&limit=15`)
+          .then((res) => memCache.history.set(next.id, { ts: Date.now(), logs: res.logs || [] }))
+          .catch(() => {});
+      }
+    }, 120);
+  }
+
   function selectLead(leadId) {
     state.selectedLeadId = leadId;
     const lead = getSelectedLead();
@@ -1339,6 +1629,7 @@
       updateHudForLead(lead);
       loadLeadCallHistory(leadId);
       loadLeadPhaseJourney(leadId);
+      prefetchNextRowDetails(leadId);
     }
   }
 
@@ -1448,8 +1739,8 @@
     const wrap = $("lead-phase-journey");
     const dncBox = $("inspector-dnc-warning");
     if (!wrap) return;
-    try {
-      const res = await api(`/api/leads/${leadId}/phases`);
+
+    const renderJourneyData = (res) => {
       const journey = res.journey || [];
       const flags = res.dnc_flags || [];
 
@@ -1462,7 +1753,6 @@
         }
       }
 
-      // Update handed-on previous phase card at top of Inspector (works for BOTH Callers and Admins, in Phase view and All Leads view!)
       const curPh = getActivePhaseObj();
       if (curPh) {
         const prior = journey.filter(
@@ -1494,6 +1784,18 @@
           `;
         })
         .join("");
+    };
+
+    const cached = memCache.journey.get(leadId);
+    if (cached && Date.now() - cached.ts < 60000) {
+      renderJourneyData(cached.data);
+      return;
+    }
+
+    try {
+      const res = await api(`/api/leads/${leadId}/phases`);
+      memCache.journey.set(leadId, { ts: Date.now(), data: res });
+      if (state.selectedLeadId === leadId) renderJourneyData(res);
     } catch (_) {
       wrap.innerHTML = '<div class="muted small">Unable to load phase history.</div>';
     }
@@ -1659,11 +1961,9 @@
     }
   }
 
-  async function loadLeadCallHistory(leadId) {
+  async function loadLeadCallHistory(leadId, forceFresh = false) {
     const wrap = $("lead-call-history");
-    try {
-      const res = await api(`/api/calls/logs?lead_id=${leadId}&limit=15`);
-      const logs = res.logs || [];
+    const renderLogs = (logs) => {
       if (!logs.length) {
         wrap.innerHTML = '<div class="muted small">No calls logged yet.</div>';
         return;
@@ -1687,6 +1987,19 @@
           `;
         })
         .join("");
+    };
+
+    const cached = !forceFresh ? memCache.history.get(leadId) : null;
+    if (cached && Date.now() - cached.ts < 60000) {
+      renderLogs(cached.logs);
+      return;
+    }
+
+    try {
+      const res = await api(`/api/calls/logs?lead_id=${leadId}&limit=15`);
+      const logs = res.logs || [];
+      memCache.history.set(leadId, { ts: Date.now(), logs });
+      if (state.selectedLeadId === leadId) renderLogs(logs);
     } catch (_) {
       wrap.innerHTML = '<div class="muted small">Unable to load call history.</div>';
     }
@@ -2995,19 +3308,22 @@
     $("devices-list").innerHTML = devices.length
       ? devices
           .map(
-            (d) => `
+            (d) => {
+              const ownerLabel = state.profile?.role === "admin" && d.user_id ? ` • ${getCallerName(d.user_id)}` : "";
+              return `
               <div class="list-card">
                 <div>
-                  <div style="display:flex;align-items:center;gap:8px">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                     <span class="dot ${d.effective_status}"></span>
                     <strong>${escapeHtml(d.device_name)}</strong>
                     <span class="badge ${d.is_default_dialer ? "badge-valid" : "badge-manual"}">${d.is_default_dialer ? "Default Caller" : "Fallback Mode"}</span>
                   </div>
-                  <div class="muted small">${escapeHtml(d.android_model || "Android")} • Battery: ${d.battery_level ?? "—"}% • Last seen: ${new Date(d.last_seen_at).toLocaleTimeString()}</div>
+                  <div class="muted small">${escapeHtml(d.android_model || "Android")}${escapeHtml(ownerLabel)} • Battery: ${d.battery_level ?? "—"}% • Last seen: ${new Date(d.last_seen_at).toLocaleTimeString()}</div>
                 </div>
                 <button class="btn btn-xs btn-danger-ghost" data-del-device="${escapeHtml(d.id)}" type="button">Unpair</button>
               </div>
-            `
+            `;
+            }
           )
           .join("")
       : '<div class="muted small">No Android devices paired yet. Install AutoKal APK and sign in with your email.</div>';
@@ -3021,11 +3337,12 @@
               <strong>${escapeHtml(m.full_name || m.email)}</strong>
               <div class="muted small">${escapeHtml(m.email)}</div>
             </div>
-            <div style="display:flex;align-items:center;gap:8px">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
               <span class="role-chip">${escapeHtml(m.role)}</span>
               ${
                 isAdmin && m.id !== state.profile?.id
-                  ? `<button class="btn btn-xs btn-outline" data-toggle-role="${escapeHtml(m.id)}" data-role="${m.role === "admin" ? "caller" : "admin"}" type="button">Make ${m.role === "admin" ? "Caller" : "Admin"}</button>`
+                  ? `<button class="btn btn-xs btn-outline" data-toggle-role="${escapeHtml(m.id)}" data-role="${m.role === "admin" ? "caller" : "admin"}" type="button">Make ${m.role === "admin" ? "Caller" : "Admin"}</button>
+                     <button class="btn btn-xs btn-danger-ghost" data-remove-member="${escapeHtml(m.id)}" data-member-label="${escapeHtml(m.full_name || m.email)}" data-member-email="${escapeHtml(m.email || "")}" type="button" title="Remove account permanently">🗑 Remove</button>`
                   : ""
               }
             </div>
@@ -3569,7 +3886,10 @@
       Promise.all([loadQueueCounts(), loadLeads()]);
     };
 
-    $("btn-refresh").onclick = () => Promise.all([loadFilters(), loadQueueCounts(), loadLeads()]);
+    $("btn-refresh").onclick = () => {
+      clearClientCaches(false);
+      Promise.all([loadFilters(), loadPhases(), loadQueueCounts(), loadLeads(true)]);
+    };
     $("btn-prev-page").onclick = () => { if (state.page > 0) { state.page--; loadLeads(); } };
     $("btn-next-page").onclick = () => { state.page++; loadLeads(); };
 
@@ -3888,6 +4208,32 @@
     };
 
     $("team-list").onclick = async (e) => {
+      const rmBtn = e.target.closest("[data-remove-member]");
+      if (rmBtn) {
+        const uid = rmBtn.dataset.removeMember;
+        const label = rmBtn.dataset.memberLabel || "this account";
+        const email = rmBtn.dataset.memberEmail ? ` (${rmBtn.dataset.memberEmail})` : "";
+        const ok = confirm(
+          `Remove account "${label}"${email} permanently?\n\n• Their login and paired Android devices will be removed.\n• Any assigned leads will safely return to the Unassigned Pool.`
+        );
+        if (!ok) return;
+        rmBtn.disabled = true;
+        try {
+          const res = await api(`/api/team/${uid}`, { method: "DELETE" });
+          const returned = (res.unassigned_phase_leads || 0) + (res.unassigned_leads || 0);
+          toast(
+            returned > 0
+              ? `Removed ${label} — ${returned} assigned leads returned to Unassigned Pool`
+              : `Removed account ${label}`,
+            "info"
+          );
+          await Promise.all([loadTeamAndDevicesView(), loadQueueCounts(), loadPhases()]);
+        } catch (err) {
+          toast(err.message, "error");
+          rmBtn.disabled = false;
+        }
+        return;
+      }
       const btn = e.target.closest("[data-toggle-role]");
       if (!btn) return;
       try {
@@ -3966,6 +4312,13 @@
       tryRefreshSession(state.token, true);
     }
   });
+
+  // Register Service Worker for instant app-shell caching (HTML/CSS/JS)
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    });
+  }
 
   // Boot
   initEvents();

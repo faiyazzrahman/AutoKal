@@ -2,11 +2,22 @@
 from io import BytesIO
 from pathlib import Path
 import openpyxl
+import pytest
 import xlrd
 from fastapi.testclient import TestClient
 
+from backend.cache import auth_cache, data_cache
 from backend.config import BASE_DIR
 from backend.main import AuthContext, app, get_auth, sb
+
+
+@pytest.fixture(autouse=True)
+def _reset_caches():
+    auth_cache.clear()
+    data_cache.clear()
+    yield
+    auth_cache.clear()
+    data_cache.clear()
 from backend.phone_utils import (
     CSV_EXPORT_HEADERS,
     export_leads_to_csv,
@@ -712,6 +723,127 @@ def test_to_call_queue_excludes_prior_phase_dnc_statuses(monkeypatch):
         assert r_cnt.json()["all"] == 4
     finally:
         app.dependency_overrides.pop(get_auth, None)
+
+
+def test_remove_team_member_guards_and_rpc(monkeypatch):
+    """Verify only admins can remove other team accounts, self-delete is blocked, and RPC is invoked."""
+    rpc_calls = []
+
+    async def fake_rpc(token, fn_name, payload=None):
+        rpc_calls.append((fn_name, payload))
+        return {
+            "removed": True,
+            "member_id": payload["p_member_id"],
+            "email": "oldcaller@example.com",
+            "unassigned_leads": 2,
+            "unassigned_phase_leads": 15,
+            "removed_devices": 1,
+        }
+
+    monkeypatch.setattr(sb, "rpc", fake_rpc)
+    client = TestClient(app)
+
+    # Unauthenticated -> 401
+    assert client.delete("/api/team/user-2").status_code == 401
+
+    # Caller -> 403
+    app.dependency_overrides[get_auth] = lambda: AuthContext(
+        token="caller-tok", user_id="caller-1", email="caller@example.com",
+        profile={"id": "caller-1", "role": "caller"},
+    )
+    try:
+        assert client.delete("/api/team/user-2").status_code == 403
+    finally:
+        app.dependency_overrides.pop(get_auth, None)
+
+    # Admin self-delete -> 400, removing other member -> 200
+    app.dependency_overrides[get_auth] = lambda: AuthContext(
+        token="admin-tok", user_id="admin-1", email="admin@example.com",
+        profile={"id": "admin-1", "role": "admin"},
+    )
+    try:
+        assert client.delete("/api/team/admin-1").status_code == 400
+        r_ok = client.delete("/api/team/user-2")
+        assert r_ok.status_code == 200
+        assert r_ok.json()["removed"] is True
+        assert r_ok.json()["unassigned_phase_leads"] == 15
+        assert rpc_calls == [("remove_team_member", {"p_member_id": "user-2"})]
+    finally:
+        app.dependency_overrides.pop(get_auth, None)
+
+
+def test_caching_gzip_sw_and_bootstrap_endpoint(monkeypatch):
+    """Verify Service Worker, Cache-Control headers, GZip, /api/bootstrap, and cache invalidation on writes."""
+    select_calls = 0
+
+    async def fake_select(token, table, params=None, with_count=False):
+        nonlocal select_calls
+        select_calls += 1
+        if table == "profiles":
+            return [{"id": "admin-1", "full_name": "Admin", "email": "admin@example.com", "role": "admin"}], 1
+        if table == "call_phases":
+            return [{"id": 1, "name": "Phase 1", "phase_number": 1, "status": "active", "color": "#4f46e5"}], 1
+        if table == "script_notes":
+            return [{"id": 1, "title": "Main Script", "content": "Hello!", "phase_id": None, "updated_at": "2026-12-31T10:00:00Z"}], 1
+        return [], 0
+
+    async def fake_insert(token, table, rows, chunk_size=200):
+        row = rows[0] if isinstance(rows, list) else rows
+        return [{"id": 2, "updated_at": "2026-12-31T11:00:00Z", **row}]
+
+    async def fake_update(token, table, filters, values):
+        return [{"id": 1, "updated_at": "2026-12-31T11:00:00Z", **values}]
+
+    monkeypatch.setattr(sb, "select", fake_select)
+    monkeypatch.setattr(sb, "insert", fake_insert)
+    monkeypatch.setattr(sb, "update", fake_update)
+
+    client = TestClient(app)
+
+    # 1. Service Worker & static asset Cache-Control headers + GZip
+    r_sw = client.get("/sw.js")
+    assert r_sw.status_code == 200
+    assert r_sw.headers.get("service-worker-allowed") == "/"
+    assert "no-cache" in r_sw.headers.get("cache-control", "")
+
+    r_css = client.get("/static/styles.css", headers={"Accept-Encoding": "gzip"})
+    assert r_css.status_code == 200
+    assert "stale-while-revalidate" in r_css.headers.get("cache-control", "")
+    assert r_css.headers.get("content-encoding") == "gzip"
+
+    # 2. /api/bootstrap auth guard & single-roundtrip payload
+    assert client.get("/api/bootstrap").status_code == 401
+    app.dependency_overrides[get_auth] = lambda: AuthContext(
+        token="admin-tok", user_id="admin-1", email="admin@example.com",
+        profile={"id": "admin-1", "full_name": "Admin", "role": "admin"},
+    )
+    try:
+        r_boot = client.get("/api/bootstrap")
+        assert r_boot.status_code == 200
+        b = r_boot.json()
+        assert b["me"]["user_id"] == "admin-1"
+        assert len(b["phases"]) == 1
+        assert len(b["scripts"]) == 1
+        assert "queue_counts" in b
+        assert "leads_page" in b
+
+        # 3. Micro-cache serves repeat /api/team with ZERO extra Supabase queries
+        calls_before = select_calls
+        r_t1 = client.get("/api/team")
+        assert r_t1.status_code == 200
+        assert select_calls == calls_before  # already warm from /api/bootstrap!
+
+        # 4. Write mutation automatically invalidates server micro-cache
+        r_post = client.post("/api/scripts", json={"title": "Updated", "content": "New pitch"})
+        assert r_post.status_code == 200
+        calls_after_write = select_calls
+        r_t2 = client.get("/api/team")
+        assert r_t2.status_code == 200
+        assert select_calls > calls_after_write
+    finally:
+        app.dependency_overrides.pop(get_auth, None)
+
+
 
 
 

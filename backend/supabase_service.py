@@ -297,3 +297,20 @@ class SupabaseService:
             raise SupabaseAPIError(resp.status_code, _extract_error(resp))
         data = resp.json()
         return data if isinstance(data, list) else []
+
+    async def rpc(
+        self,
+        token: str,
+        fn_name: str,
+        payload: dict[str, Any] | None = None,
+    ) -> Any:
+        resp = await self._client.post(
+            f"{self.base_url}/rest/v1/rpc/{fn_name}",
+            headers=self._rest_headers(token),
+            json=payload or {},
+        )
+        if resp.status_code >= 400:
+            raise SupabaseAPIError(resp.status_code, _extract_error(resp))
+        if not resp.text:
+            return None
+        return resp.json()

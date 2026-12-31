@@ -19,9 +19,11 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from .cache import auth_cache, data_cache, invalidate_all_data_cache, token_fingerprint
 from .config import BASE_DIR, settings
 from .phone_utils import (
     VALID_CALL_STATUSES,
@@ -78,6 +80,33 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(GZipMiddleware, minimum_size=500)
+
+
+@app.middleware("http")
+async def cache_headers_and_invalidation_middleware(request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    method = request.method.upper()
+
+    # Auto-invalidate server-side micro-caches immediately on any successful write mutation
+    if method in ("POST", "PATCH", "PUT", "DELETE") and path.startswith("/api/") and response.status_code < 400:
+        readonly_posts = ("/api/assignments/preview", "/api/phases/preview-enroll", "/api/auth/login", "/api/auth/refresh")
+        if path not in readonly_posts:
+            invalidate_all_data_cache()
+        if path.startswith("/api/team") or path == "/api/auth/logout":
+            auth_cache.clear()
+
+    # Browser caching headers for fast static asset loading
+    if path.startswith("/static/"):
+        if path.endswith("sw.js"):
+            response.headers["Cache-Control"] = "no-cache"
+        else:
+            response.headers["Cache-Control"] = "public, max-age=300, stale-while-revalidate=86400"
+    elif path == "/api/health":
+        response.headers["Cache-Control"] = "public, max-age=60"
+
+    return response
 
 
 class AuthContext:
@@ -103,6 +132,12 @@ async def get_auth(authorization: str = Header(default="")) -> AuthContext:
     token = authorization[7:].strip()
     if not token:
         raise HTTPException(status_code=401, detail="Empty Bearer token")
+
+    cache_key = f"auth:{token_fingerprint(token)}"
+    cached = auth_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
     try:
         user = await sb.get_user(token)
         user_id = user["id"]
@@ -111,19 +146,19 @@ async def get_auth(authorization: str = Header(default="")) -> AuthContext:
             "profiles",
             {"id": f"eq.{user_id}", "select": "*"},
         )
-        profile = rows[0] if rows else {
-            "id": user_id,
-            "email": user.get("email", ""),
-            "full_name": user.get("user_metadata", {}).get("full_name", ""),
-            "role": "caller",
-            "is_active": True,
-        }
-        return AuthContext(
+        if not rows:
+            raise HTTPException(status_code=401, detail="Account has been removed")
+        profile = rows[0]
+        if profile.get("is_active") is False:
+            raise HTTPException(status_code=403, detail="Account is deactivated")
+        ctx = AuthContext(
             token=token,
             user_id=user_id,
             email=user.get("email", ""),
             profile=profile,
         )
+        auth_cache.set(cache_key, ctx, ttl_seconds=30.0)
+        return ctx
     except SupabaseAPIError as exc:
         raise _handle_sb_error(exc)
 
@@ -659,13 +694,19 @@ async def auth_logout(auth: AuthContext = Depends(get_auth)) -> dict[str, str]:
 
 @app.get("/api/team")
 async def list_team(auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+    ck = f"team:{auth.user_id}:{auth.role}"
+    cached = data_cache.get(ck)
+    if cached is not None:
+        return cached
     try:
         profiles, _ = await sb.select(
             auth.token,
             "profiles",
             {"select": "*", "order": "created_at.asc"},
         )
-        return {"members": profiles, "is_admin": auth.is_admin}
+        res = {"members": profiles, "is_admin": auth.is_admin}
+        data_cache.set(ck, res, ttl_seconds=30.0)
+        return res
     except SupabaseAPIError as exc:
         raise _handle_sb_error(exc)
 
@@ -719,6 +760,22 @@ async def update_team_member(
         if not rows:
             raise HTTPException(status_code=404, detail="Member not found")
         return {"member": rows[0]}
+    except SupabaseAPIError as exc:
+        raise _handle_sb_error(exc)
+
+
+@app.delete("/api/team/{member_id}")
+async def remove_team_member(
+    member_id: str,
+    auth: AuthContext = Depends(get_auth),
+) -> dict[str, Any]:
+    if not auth.is_admin:
+        raise HTTPException(status_code=403, detail="Admin access required")
+    if member_id == auth.user_id:
+        raise HTTPException(status_code=400, detail="You cannot remove your own account")
+    try:
+        result = await sb.rpc(auth.token, "remove_team_member", {"p_member_id": member_id})
+        return result if isinstance(result, dict) else {"removed": True, "member_id": member_id}
     except SupabaseAPIError as exc:
         raise _handle_sb_error(exc)
 
@@ -899,6 +956,10 @@ async def list_phases(
     include_archived: bool = Query(default=False),
     auth: AuthContext = Depends(get_auth),
 ) -> dict[str, Any]:
+    ck = f"phases:{auth.user_id}:{auth.role}:{int(include_archived)}"
+    cached = data_cache.get(ck)
+    if cached is not None:
+        return cached
     try:
         p_params: dict[str, str] = {"select": "*", "order": "phase_number.asc,created_at.desc"}
         if not include_archived:
@@ -995,7 +1056,9 @@ async def list_phases(
             enriched.append({**p, **st_box, "progress_pct": pct})
 
         enriched.sort(key=lambda x: (status_rank.get(x.get("status", "active"), 9), x.get("phase_number", 1), -int(x["id"])))
-        return {"phases": enriched}
+        res = {"phases": enriched}
+        data_cache.set(ck, res, ttl_seconds=20.0)
+        return res
     except SupabaseAPIError as exc:
         raise _handle_sb_error(exc)
 
@@ -1236,6 +1299,10 @@ async def get_lead_phase_journey(
 
 @app.get("/api/leads/filters")
 async def get_lead_filters(auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+    ck = f"filters:{auth.user_id}:{auth.role}"
+    cached = data_cache.get(ck)
+    if cached is not None:
+        return cached
     try:
         rows = await sb.select_all(
             auth.token,
@@ -1247,7 +1314,7 @@ async def get_lead_filters(auth: AuthContext = Depends(get_auth)) -> dict[str, A
             "campaigns",
             {"select": "id,name,source_file", "order": "created_at.desc"},
         )
-        return {
+        res = {
             "coaching_centers": sorted({r["coaching_center"] for r in rows if r.get("coaching_center")}),
             "schools": sorted({r["school"] for r in rows if r.get("school")}),
             "grades": sorted({r["grade"] for r in rows if r.get("grade")}),
@@ -1256,6 +1323,8 @@ async def get_lead_filters(auth: AuthContext = Depends(get_auth)) -> dict[str, A
             "call_statuses": sorted(VALID_CALL_STATUSES),
             "campaigns": campaigns,
         }
+        data_cache.set(ck, res, ttl_seconds=45.0)
+        return res
     except SupabaseAPIError as exc:
         raise _handle_sb_error(exc)
 
@@ -1267,6 +1336,10 @@ async def get_queue_counts(
     auth: AuthContext = Depends(get_auth),
 ) -> dict[str, Any]:
     """Fast queue-pill counts for the caller/admin calling workspace (global or phase-scoped)."""
+    ck = f"qcounts:{auth.user_id}:{auth.role}:{assigned_to}:{phase_id}"
+    cached = data_cache.get(ck)
+    if cached is not None:
+        return cached
     try:
         if phase_id is not None:
             qc_params: dict[str, str] = {
@@ -1350,7 +1423,7 @@ async def get_queue_counts(
             if ns in NEEDS_FIX_NUMBER_STATUSES:
                 needs_fix += 1
 
-        return {
+        res = {
             "all": len(scoped),
             "to_call": to_call,
             "callbacks": callbacks,
@@ -1361,6 +1434,8 @@ async def get_queue_counts(
             "my_to_call": my_to_call,
             "my_called_today": my_called_today,
         }
+        data_cache.set(ck, res, ttl_seconds=15.0)
+        return res
     except SupabaseAPIError as exc:
         raise _handle_sb_error(exc)
 
@@ -2971,13 +3046,87 @@ async def analytics_summary(
 
 @app.get("/api/scripts")
 async def list_script_notes(auth: AuthContext = Depends(get_auth)) -> dict[str, Any]:
+    ck = f"scripts:{auth.role}"
+    cached = data_cache.get(ck)
+    if cached is not None:
+        return cached
     try:
         rows, _ = await sb.select(
             auth.token,
             "script_notes",
             {"select": "*", "order": "is_pinned.desc,updated_at.desc", "limit": "50"},
         )
-        return {"scripts": rows, "is_admin": auth.is_admin}
+        res = {"scripts": rows, "is_admin": auth.is_admin}
+        data_cache.set(ck, res, ttl_seconds=20.0)
+        return res
+    except SupabaseAPIError as exc:
+        raise _handle_sb_error(exc)
+
+
+@app.get("/api/bootstrap")
+async def bootstrap_workspace(
+    phase_id: int | None = None,
+    queue_filter: str = "to_call",
+    limit: int = Query(default=100, ge=1, le=500),
+    auth: AuthContext = Depends(get_auth),
+) -> dict[str, Any]:
+    """Single-roundtrip initial load: returns profile, team, filters, phases, scripts, devices, counts & first page of leads in parallel."""
+    try:
+        team_res, filters_res, phases_res, scripts_res, devices_res = await asyncio.gather(
+            list_team(auth=auth),
+            get_lead_filters(auth=auth),
+            list_phases(include_archived=False, auth=auth),
+            list_script_notes(auth=auth),
+            list_devices(mine_only=True, auth=auth),
+        )
+
+        # Auto-pick active phase for callers if phase_id is unset or has no leads assigned to them
+        phases_list = phases_res.get("phases") or []
+        effective_phase_id = phase_id
+        if effective_phase_id is not None and not any(int(p["id"]) == int(effective_phase_id) for p in phases_list):
+            effective_phase_id = None
+        if not auth.is_admin:
+            my_phases = [p for p in phases_list if p.get("status") != "archived" and (p.get("total") or 0) > 0]
+            if effective_phase_id is not None and not any(int(p["id"]) == int(effective_phase_id) for p in my_phases):
+                effective_phase_id = None
+            if effective_phase_id is None and my_phases:
+                pref = next((p for p in my_phases if p.get("status") == "active" and (p.get("to_call") or 0) > 0), None) \
+                    or next((p for p in my_phases if p.get("status") == "active"), None) \
+                    or my_phases[0]
+                effective_phase_id = int(pref["id"])
+
+        counts_res, leads_res = await asyncio.gather(
+            get_queue_counts(assigned_to="", phase_id=effective_phase_id, auth=auth),
+            list_leads(
+                phase_id=effective_phase_id,
+                queue_filter=queue_filter,
+                limit=limit,
+                offset=0,
+                auth=auth,
+            ),
+        )
+
+        return {
+            "me": {
+                "user_id": auth.user_id,
+                "email": auth.email,
+                "profile": auth.profile,
+                "supabase_url": settings.SUPABASE_URL,
+            },
+            "health": {
+                "status": "ok",
+                "demo_csv_available": settings.DEMO_CSV_PATH.exists(),
+                "apk_version": "1.0.2",
+            },
+            "active_phase_id": effective_phase_id,
+            "team": team_res.get("members") or [],
+            "filters": filters_res,
+            "phases": phases_list,
+            "scripts": scripts_res.get("scripts") or [],
+            "devices": devices_res.get("devices") or [],
+            "queue_counts": counts_res,
+            "leads_page": leads_res,
+        }
     except SupabaseAPIError as exc:
         raise _handle_sb_error(exc)
 
@@ -3191,9 +3340,27 @@ if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
+@app.get("/sw.js")
+async def serve_service_worker():
+    sw_path = STATIC_DIR / "sw.js"
+    if not sw_path.exists():
+        raise HTTPException(status_code=404, detail="Service worker not found")
+    return FileResponse(
+        str(sw_path),
+        media_type="application/javascript",
+        headers={
+            "Cache-Control": "no-cache",
+            "Service-Worker-Allowed": "/",
+        },
+    )
+
+
 @app.get("/")
 async def serve_index():
     index_path = STATIC_DIR / "index.html"
     if not index_path.exists():
         return {"message": "AutoKal Backend API is running. UI not built yet."}
-    return FileResponse(str(index_path))
+    return FileResponse(
+        str(index_path),
+        headers={"Cache-Control": "no-cache"},
+    )
