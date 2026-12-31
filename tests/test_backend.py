@@ -355,8 +355,13 @@ def test_multiphase_preview_enroll_and_dnc_protection(monkeypatch):
                     {"id": 102, "phase_id": 1, "lead_id": 2, "assigned_to": "u1", "call_status": "Interested", "attempts": 1, "comment": "Wants demo", "lead": {"id": 2, "name": "Afrin", "school": "Girls Ideal", "grade": "Class 8", "number_status": "Valid", "call_status": "Interested"}},
                     {"id": 103, "phase_id": 1, "lead_id": 3, "assigned_to": "u2", "call_status": "Admitted", "attempts": 2, "comment": "Paid", "lead": {"id": 3, "name": "Admitted Student", "school": "Girls Ideal", "grade": "Class 8", "number_status": "Valid", "call_status": "Admitted"}},
                     {"id": 104, "phase_id": 1, "lead_id": 4, "assigned_to": "u2", "call_status": "Wrong Number", "attempts": 1, "comment": "Wrong", "lead": {"id": 4, "name": "Wrong Num", "school": "Girls Ideal", "grade": "Class 8", "number_status": "Valid", "call_status": "Wrong Number"}},
+                    {"id": 106, "phase_id": 1, "lead_id": 6, "assigned_to": "u2", "call_status": "Switched Off", "attempts": 1, "comment": "Off", "lead": {"id": 6, "name": "Switched Off Lead", "school": "Girls Ideal", "grade": "Class 8", "number_status": "Valid", "call_status": "Switched Off"}},
+                    {"id": 107, "phase_id": 1, "lead_id": 7, "assigned_to": "u2", "call_status": "Not Interested", "attempts": 1, "comment": "No", "lead": {"id": 7, "name": "Not Interested Lead", "school": "Girls Ideal", "grade": "Class 8", "number_status": "Valid", "call_status": "Not Interested"}},
                     {"id": 105, "phase_id": 1, "lead_id": 5, "assigned_to": None, "call_status": "Callback", "attempts": 1, "comment": "Call Friday", "lead": {"id": 5, "name": "Nusrat", "school": "Monipur School", "grade": "Class 9", "number_status": "Valid", "call_status": "Callback"}},
-                ], 5
+                ], 7
+            # Prior DNC phase_leads lookup
+            if "call_status" in p_dict and p_dict.get("select") == "lead_id":
+                return [{"lead_id": 3}, {"lead_id": 4}, {"lead_id": 6}, {"lead_id": 7}], 4
         return [], 0
 
     inserted_batches = []
@@ -377,7 +382,22 @@ def test_multiphase_preview_enroll_and_dnc_protection(monkeypatch):
     try:
         client = TestClient(app)
 
-        # Preview promoting from Phase 1 into Phase 2 (should exclude lead 1 already in phase 2, and leads 3 & 4 DNC!)
+        # Preview promoting from Phase 1 into Phase 2 with NO status filter (All Eligible)
+        # must auto-skip Admitted (3), Wrong Number (4), Switched Off (6), Not Interested (7), and already-enrolled (1)!
+        r_prev_all = client.post(
+            "/api/phases/preview-enroll",
+            json={
+                "source_phase_id": 1,
+                "exclude_phase_id": 2,
+                "call_statuses": [],
+                "valid_only": True,
+                "exclude_dnc": True,
+            },
+        )
+        assert r_prev_all.status_code == 200
+        assert r_prev_all.json()["matching_count"] == 2  # Leads 2 & 5 only
+
+        # Preview promoting from Phase 1 into Phase 2 (should exclude lead 1 already in phase 2, and leads 3, 4, 6, 7 DNC!)
         r_prev = client.post(
             "/api/phases/preview-enroll",
             json={
@@ -528,6 +548,72 @@ def test_phase2_handoff_previous_status_notes_and_prev_filter(monkeypatch):
         assert r_s.json()["leads"][0]["name"] == "Ayan"
     finally:
         app.dependency_overrides.pop(get_auth, None)
+
+
+def test_caller_sees_previous_phase_responses_and_strict_queue_scope(monkeypatch):
+    """Verify non-admin callers get strict queue scoping AND full prior-phase responses/notes."""
+    captured = []
+
+    async def fake_select(token, table, params=None, with_count=False):
+        p = dict(params) if isinstance(params, list) else (params or {})
+        captured.append((table, dict(p)))
+        if table == "call_phases":
+            return [
+                {"id": 1, "name": "Phase 1", "phase_number": 1, "status": "completed", "color": "#0ea5e9"},
+                {"id": 3, "name": "Phase 2", "phase_number": 2, "status": "active", "color": "#10b981"},
+            ], 2
+        if table == "phase_leads" and p.get("phase_id") == "eq.3":
+            # Only caller's assigned row in Phase 2
+            return [
+                {"id": 301, "phase_id": 3, "lead_id": 10, "assigned_to": "caller-1", "call_status": "Pending", "attempts": 0, "comment": "", "lead": {"id": 10, "name": "Fayaaz", "school": "Girls Ideal", "grade": "Class 8", "number": "01711111111", "number_status": "Valid", "call_status": "Interested", "comment": "++"}},
+            ], 1
+        if table == "phase_leads" and "lead_id" in p:
+            # History query returns BOTH Phase 1 (assigned to admin) and Phase 2 (assigned to caller-1)
+            return [
+                {"id": 101, "phase_id": 1, "lead_id": 10, "assigned_to": "admin-1", "call_status": "Interested", "attempts": 1, "comment": "wants evening batch", "last_called_at": None, "phase": {"id": 1, "name": "Phase 1", "phase_number": 1, "color": "#0ea5e9", "status": "completed"}},
+                {"id": 301, "phase_id": 3, "lead_id": 10, "assigned_to": "caller-1", "call_status": "Pending", "attempts": 0, "comment": "", "last_called_at": None, "phase": {"id": 3, "name": "Phase 2", "phase_number": 2, "color": "#10b981", "status": "active"}},
+            ], 2
+        if table == "phase_leads":
+            return [
+                {"phase_id": 3, "assigned_to": "caller-1", "call_status": "Pending", "attempts": 0, "next_followup_at": None, "lead": {"number_status": "Valid"}},
+            ], 1
+        return [], 0
+
+    monkeypatch.setattr(sb, "select", fake_select)
+    app.dependency_overrides[get_auth] = lambda: AuthContext(
+        token="caller-token",
+        user_id="caller-1",
+        email="caller@example.com",
+        profile={"id": "caller-1", "role": "caller"},
+    )
+    try:
+        client = TestClient(app)
+
+        # 1. Caller's /api/phases filters phase_leads by assigned_to = caller-1
+        r_ph = client.get("/api/phases")
+        assert r_ph.status_code == 200
+        assert any(t == "phase_leads" and p.get("assigned_to") == "eq.caller-1" for t, p in captured)
+
+        # 2. Caller's Phase 2 leads query enforces assigned_to = caller-1 AND still attaches Phase 1 previous response!
+        r_leads = client.get("/api/leads?phase_id=3")
+        assert r_leads.status_code == 200
+        leads = r_leads.json()["leads"]
+        assert len(leads) == 1
+        assert leads[0]["call_status"] == "Pending"
+        assert len(leads[0]["previous_phases"]) == 1
+        assert leads[0]["previous_phases"][0]["call_status"] == "Interested"
+        assert leads[0]["previous_phases"][0]["comment"] == "wants evening batch"
+
+        # 3. Verify dynamic ratio controls exist in served HTML/CSS
+        html = client.get("/").text
+        css = client.get("/static/styles.css").text
+        assert "btn-sidebar-toggle" in html
+        assert "dialer-resizer" in html
+        assert "mobile-pane-tabs" in html
+        assert "max-aspect-ratio" in css
+    finally:
+        app.dependency_overrides.pop(get_auth, None)
+
 
 
 

@@ -79,6 +79,7 @@
     <!-- Clean Glass Top Header -->
     <header class="topbar">
       <div class="topbar-left">
+        <button id="btn-sidebar-toggle" class="btn btn-ghost btn-xs sidebar-toggle-btn" type="button" title="Collapse / expand sidebar">☰</button>
         <div class="brand-mini">
           <span class="brand-logo sm">AK</span>
           <span class="brand-title">AutoKal</span>
@@ -131,34 +132,34 @@
     <!-- Body Grid -->
     <div class="workspace">
       <!-- Left Glass Nav Rail -->
-      <nav class="sidebar">
-        <button class="nav-item active" data-view="dialer" type="button">
+      <nav id="app-sidebar" class="sidebar">
+        <button class="nav-item active" data-view="dialer" title="Dialer &amp; Leads" type="button">
           <span class="nav-icon">☎</span>
-          <span id="nav-label-dialer">Dialer &amp; Leads</span>
+          <span class="nav-text" id="nav-label-dialer">Dialer &amp; Leads</span>
           <span id="nav-count-leads" class="nav-badge">0</span>
         </button>
-        <button class="nav-item" data-view="phases" type="button">
+        <button class="nav-item" data-view="phases" title="Call Phases" type="button">
           <span class="nav-icon">🌊</span>
-          <span>Call Phases</span>
+          <span class="nav-text">Call Phases</span>
           <span id="nav-count-phases" class="nav-badge">0</span>
         </button>
-        <button id="nav-assign" class="nav-item hidden" data-view="assign" type="button">
+        <button id="nav-assign" class="nav-item hidden" data-view="assign" title="Assign Calls" type="button">
           <span class="nav-icon">📋</span>
-          <span>Assign Calls</span>
+          <span class="nav-text">Assign Calls</span>
           <span id="nav-count-unassigned" class="nav-badge warn">0</span>
         </button>
-        <button class="nav-item" data-view="followups" type="button">
+        <button class="nav-item" data-view="followups" title="Follow-Ups" type="button">
           <span class="nav-icon">⏰</span>
-          <span>Follow-Ups</span>
+          <span class="nav-text">Follow-Ups</span>
           <span id="nav-count-followups" class="nav-badge warn">0</span>
         </button>
-        <button class="nav-item" data-view="analytics" type="button">
+        <button class="nav-item" data-view="analytics" title="Live Analytics" type="button">
           <span class="nav-icon">📊</span>
-          <span id="nav-label-analytics">Live Analytics</span>
+          <span class="nav-text" id="nav-label-analytics">Live Analytics</span>
         </button>
-        <button class="nav-item" data-view="team" type="button">
+        <button class="nav-item" data-view="team" title="Team &amp; Devices" type="button">
           <span class="nav-icon" id="nav-icon-team">👥</span>
-          <span id="nav-label-team">Team &amp; Devices</span>
+          <span class="nav-text" id="nav-label-team">Team &amp; Devices</span>
         </button>
 
         <div class="sidebar-spacer"></div>
@@ -191,7 +192,13 @@
           </div>
         </div>
 
-        <div class="dialer-split">
+        <!-- Portrait / Narrow Screen Pane Switcher -->
+        <div id="mobile-pane-tabs" class="mobile-pane-tabs">
+          <button class="mobile-pane-tab active" data-pane="leads" type="button">📋 Leads List</button>
+          <button class="mobile-pane-tab" data-pane="inspector" type="button">📞 Call &amp; Wrap-Up</button>
+        </div>
+
+        <div id="dialer-split" class="dialer-split pane-leads">
           <!-- Left: Phase Bar, Queue, Table -->
           <section class="leads-pane">
             <!-- Multi-Phase Switcher Bar -->
@@ -347,6 +354,9 @@
               </div>
             </div>
           </section>
+
+          <!-- Draggable Split Resizer -->
+          <div id="dialer-resizer" class="dialer-resizer" title="Drag to resize • Double-click to reset"></div>
 
           <!-- Right: Glass Live Call HUD & Decluttered Inspector -->
           <aside class="inspector-pane">
@@ -877,7 +887,7 @@
 
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <label class="check-pill"><input id="enroll-valid-only" type="checkbox" checked /> Valid numbers only</label>
-            <label class="check-pill"><input id="enroll-exclude-dnc" type="checkbox" checked /> Skip Admitted / Wrong Number / Not Interested</label>
+            <label class="check-pill"><input id="enroll-exclude-dnc" type="checkbox" checked /> Auto-skip Not Interested, Switched Off, Wrong Number &amp; Admitted</label>
           </div>
 
           <div class="match-banner">

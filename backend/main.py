@@ -150,7 +150,7 @@ def _compute_device_online(device: dict[str, Any]) -> dict[str, Any]:
 TO_CALL_STATUSES = ("Pending", "No Answer", "Callback", "Calling")
 COMPLETED_STATUSES = ("Interested", "Admitted", "Not Interested", "Wrong Number", "Completed", "Switched Off", "Busy")
 NEEDS_FIX_NUMBER_STATUSES = ("Manual Input Needed", "Missing", "Invalid")
-DNC_STATUSES = ("Admitted", "Wrong Number", "Not Interested")
+DNC_STATUSES = ("Admitted", "Wrong Number", "Not Interested", "Switched Off")
 
 
 def _merge_phase_lead_row(pl: dict[str, Any]) -> dict[str, Any]:
@@ -712,6 +712,17 @@ async def _resolve_enroll_candidates(
     allowed_statuses = set(body.call_statuses or [])
     dnc_block = set(DNC_STATUSES) - allowed_statuses if body.exclude_dnc else set()
 
+    # Also collect any leads that hit a DNC/skip status in ANY prior phase so they are auto-skipped
+    prior_dnc_lead_ids: set[int] = set()
+    if dnc_block:
+        dnc_csv = ",".join(sorted(dnc_block))
+        dnc_pl_rows = await sb.select_all(
+            token,
+            "phase_leads",
+            {"call_status": f"in.({dnc_csv})", "select": "lead_id"},
+        )
+        prior_dnc_lead_ids = {int(r["lead_id"]) for r in dnc_pl_rows if r.get("lead_id") is not None}
+
     raw_items: list[dict[str, Any]] = []
     if body.lead_ids:
         rows: list[dict[str, Any]] = []
@@ -811,7 +822,11 @@ async def _resolve_enroll_candidates(
             continue
         if allowed_statuses and item["call_status"] not in allowed_statuses:
             continue
-        if dnc_block and (item["call_status"] in dnc_block or item["master_status"] in dnc_block):
+        if dnc_block and (
+            item["call_status"] in dnc_block
+            or item["master_status"] in dnc_block
+            or lid in prior_dnc_lead_ids
+        ):
             continue
         if lid in existing_in_target:
             already_excluded += 1
@@ -831,13 +846,12 @@ async def list_phases(
         if not include_archived:
             p_params["status"] = "neq.archived"
         phases, _ = await sb.select(auth.token, "call_phases", p_params)
-        pl_rows = await sb.select_all(
-            auth.token,
-            "phase_leads",
-            {
-                "select": "phase_id,assigned_to,call_status,attempts,next_followup_at,lead:leads(number_status)",
-            },
-        )
+        pl_params: dict[str, str] = {
+            "select": "phase_id,assigned_to,call_status,attempts,next_followup_at,lead:leads(number_status)",
+        }
+        if not auth.is_admin:
+            pl_params["assigned_to"] = f"eq.{auth.user_id}"
+        pl_rows = await sb.select_all(auth.token, "phase_leads", pl_params)
         stats: dict[int, dict[str, int]] = {}
         for r in pl_rows:
             pid = r.get("phase_id")
@@ -1170,14 +1184,13 @@ async def get_queue_counts(
     """Fast queue-pill counts for the caller/admin calling workspace (global or phase-scoped)."""
     try:
         if phase_id is not None:
-            raw_pl = await sb.select_all(
-                auth.token,
-                "phase_leads",
-                {
-                    "phase_id": f"eq.{phase_id}",
-                    "select": "id,assigned_to,call_status,next_followup_at,last_called_at,lead:leads!inner(number_status)",
-                },
-            )
+            qc_params: dict[str, str] = {
+                "phase_id": f"eq.{phase_id}",
+                "select": "id,assigned_to,call_status,next_followup_at,last_called_at,lead:leads!inner(number_status)",
+            }
+            if not auth.is_admin:
+                qc_params["assigned_to"] = f"eq.{auth.user_id}"
+            raw_pl = await sb.select_all(auth.token, "phase_leads", qc_params)
             rows = [
                 {
                     "id": r["id"],
@@ -1300,7 +1313,9 @@ async def list_leads(
     }
     col = sort_by if sort_by in allowed_sort else "id"
     direction = "desc" if sort_dir.lower() == "desc" else "asc"
-    effective_assigned = auth.user_id if assigned_to == "mine" else assigned_to
+    effective_assigned = (
+        auth.user_id if (not auth.is_admin and phase_id is not None) else (auth.user_id if assigned_to == "mine" else assigned_to)
+    )
 
     if phase_id is not None:
         try:
@@ -2195,7 +2210,9 @@ async def export_csv(
     queue_filter: str = "",
     auth: AuthContext = Depends(get_auth),
 ) -> PlainTextResponse:
-    effective_assigned = auth.user_id if assigned_to == "mine" else assigned_to
+    effective_assigned = (
+        auth.user_id if (not auth.is_admin and phase_id is not None) else (auth.user_id if assigned_to == "mine" else assigned_to)
+    )
     try:
         if phase_id is not None:
             rows = await _query_phase_leads(
@@ -2259,7 +2276,9 @@ async def export_xls(
     lead_ids: str = "",
     auth: AuthContext = Depends(get_auth),
 ) -> Response:
-    effective_assigned = auth.user_id if assigned_to == "mine" else assigned_to
+    effective_assigned = (
+        auth.user_id if (not auth.is_admin and phase_id is not None) else (auth.user_id if assigned_to == "mine" else assigned_to)
+    )
     try:
         if lead_ids.strip():
             parsed_ids = [tok.strip() for tok in lead_ids.split(",") if tok.strip().isdigit()]
@@ -2617,6 +2636,8 @@ async def list_call_logs(
     ]
     if lead_id is not None:
         params.append(("lead_id", f"eq.{lead_id}"))
+    elif not auth.is_admin:
+        params.append(("user_id", f"eq.{auth.user_id}"))
     try:
         rows, _ = await sb.select(auth.token, "call_logs", params)
         return {"logs": rows}
@@ -2651,14 +2672,13 @@ async def analytics_summary(
 ) -> dict[str, Any]:
     try:
         if phase_id is not None:
-            raw_pl = await sb.select_all(
-                auth.token,
-                "phase_leads",
-                {
-                    "phase_id": f"eq.{phase_id}",
-                    "select": "id,lead_id,assigned_to,call_status,attempts,next_followup_at,last_called_at,lead:leads!inner(coaching_center,school,grade,group_name,number_status,duplicate_number)",
-                },
-            )
+            an_pl_params: dict[str, str] = {
+                "phase_id": f"eq.{phase_id}",
+                "select": "id,lead_id,assigned_to,call_status,attempts,next_followup_at,last_called_at,lead:leads!inner(coaching_center,school,grade,group_name,number_status,duplicate_number)",
+            }
+            if not auth.is_admin:
+                an_pl_params["assigned_to"] = f"eq.{auth.user_id}"
+            raw_pl = await sb.select_all(auth.token, "phase_leads", an_pl_params)
             leads = [
                 {
                     "id": r["lead_id"],
@@ -2691,6 +2711,8 @@ async def analytics_summary(
         }
         if phase_id is not None:
             log_params["phase_id"] = f"eq.{phase_id}"
+        if not auth.is_admin:
+            log_params["user_id"] = f"eq.{auth.user_id}"
         logs = await sb.select_all(auth.token, "call_logs", log_params)
 
         # Phase-level comparison across all non-archived phases
@@ -2699,11 +2721,10 @@ async def analytics_summary(
             "call_phases",
             {"select": "id,name,phase_number,status,color", "status": "neq.archived", "order": "phase_number.asc,created_at.desc"},
         )
-        all_pl = await sb.select_all(
-            auth.token,
-            "phase_leads",
-            {"select": "phase_id,call_status,attempts"},
-        )
+        all_pl_params: dict[str, str] = {"select": "phase_id,call_status,attempts"}
+        if not auth.is_admin:
+            all_pl_params["assigned_to"] = f"eq.{auth.user_id}"
+        all_pl = await sb.select_all(auth.token, "phase_leads", all_pl_params)
         pl_by_phase: dict[int, dict[str, int]] = {}
         for pl in all_pl:
             pid = pl.get("phase_id")

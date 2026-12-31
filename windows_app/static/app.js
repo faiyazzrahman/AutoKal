@@ -1388,7 +1388,10 @@
     $("inspector-empty").classList.add("hidden");
     $("inspector-body").classList.remove("hidden");
     renderActivePhaseScript();
-    renderPrevHandoffCard(lead.previous_phases || []);
+    const initialPrev = (lead.previous_phases && lead.previous_phases.length)
+      ? lead.previous_phases
+      : (lead.phase_history || []);
+    renderPrevHandoffCard(initialPrev);
 
     $("edit-name").value = lead.name || "";
     $("edit-contact-type").value = lead.contact_type || "";
@@ -1440,7 +1443,7 @@
         }
       }
 
-      // Update handed-on previous phase card at top of Inspector
+      // Update handed-on previous phase card at top of Inspector (works for BOTH Callers and Admins, in Phase view and All Leads view!)
       const curPh = getActivePhaseObj();
       if (curPh) {
         const prior = journey.filter(
@@ -1450,7 +1453,7 @@
         );
         renderPrevHandoffCard(prior);
       } else {
-        renderPrevHandoffCard([]);
+        renderPrevHandoffCard(journey);
       }
 
       if (!journey.length) {
@@ -1571,11 +1574,14 @@
           const when = new Date(l.started_at).toLocaleString();
           const ph = l.phase_id ? state.phases.find((p) => Number(p.id) === Number(l.phase_id)) : null;
           const phBadge = ph ? `<span class="badge badge-phase">P${ph.phase_number}</span> ` : "";
+          const dispBadge = l.disposition ? ` <span class="badge ${statusClass(l.disposition)}">${escapeHtml(l.disposition)}</span>` : "";
+          const noteLine = l.notes ? `<div class="muted small">“${escapeHtml(l.notes)}”</div>` : "";
           return `
             <div class="history-item">
               <div>
-                ${phBadge}<strong>${escapeHtml(l.state.toUpperCase())}</strong> • SIM ${(l.sim_slot || 0) + 1}
+                ${phBadge}<strong>${escapeHtml(l.state.toUpperCase())}</strong> • SIM ${(l.sim_slot || 0) + 1}${dispBadge}
                 <div class="muted small">${escapeHtml(when)}</div>
+                ${noteLine}
               </div>
               <div class="phone-cell">${formatDuration(l.duration_seconds)}</div>
             </div>
@@ -1829,13 +1835,27 @@
       const res = await api(`/api/phases?include_archived=${includeArchived ? "true" : "false"}`);
       state.phases = res.phases || [];
 
-      if (state.activePhaseId && !state.phases.some((p) => Number(p.id) === Number(state.activePhaseId))) {
+      const isAdmin = isAdminUser();
+      const myAssignedPhases = state.phases.filter((p) => p.status !== "archived" && (isAdmin || (p.total || 0) > 0));
+
+      if (state.activePhaseId && !myAssignedPhases.some((p) => Number(p.id) === Number(state.activePhaseId))) {
         state.activePhaseId = null;
         localStorage.removeItem("autokal_phase_id");
       }
 
-      const activeCount = state.phases.filter((p) => p.status === "active").length;
-      if ($("nav-count-phases")) $("nav-count-phases").textContent = String(activeCount || state.phases.length);
+      // For non-admin callers, auto-select their active assigned phase so they land directly on their phase queue with Phase 1 hand-off visible!
+      if (!isAdmin && !state.activePhaseId && myAssignedPhases.length) {
+        const preferred = myAssignedPhases.find((p) => p.status === "active" && (p.to_call || 0) > 0)
+          || myAssignedPhases.find((p) => p.status === "active")
+          || myAssignedPhases[0];
+        if (preferred) {
+          state.activePhaseId = Number(preferred.id);
+          localStorage.setItem("autokal_phase_id", String(state.activePhaseId));
+        }
+      }
+
+      const activeCount = myAssignedPhases.filter((p) => p.status === "active").length;
+      if ($("nav-count-phases")) $("nav-count-phases").textContent = String(activeCount || myAssignedPhases.length);
 
       renderDialerPhasePills();
       syncPhaseDropdowns();
@@ -1850,7 +1870,8 @@
   function renderDialerPhasePills() {
     const wrap = $("dialer-phase-pills");
     if (!wrap) return;
-    const visiblePhases = state.phases.filter((p) => p.status !== "archived");
+    const isAdmin = isAdminUser();
+    const visiblePhases = state.phases.filter((p) => p.status !== "archived" && (isAdmin || (p.total || 0) > 0));
     const allBtn = `<button class="phase-pill ${!state.activePhaseId ? "active" : ""}" data-phase="" type="button">All Leads</button>`;
     const pills = visiblePhases
       .map((p) => {
@@ -2120,7 +2141,6 @@
       state.enrollStatuses.add("Callback");
     } else if (preset === "retry") {
       state.enrollStatuses.add("No Answer");
-      state.enrollStatuses.add("Switched Off");
       state.enrollStatuses.add("Busy");
     } else if (preset === "pending") {
       state.enrollStatuses.add("Pending");
@@ -2759,6 +2779,87 @@
     };
     const savedTheme = localStorage.getItem("autokal_theme") || "light";
     document.documentElement.dataset.theme = savedTheme;
+
+    // Collapsible Sidebar Rail Toggle (persisted for any screen ratio)
+    const sidebarEl = $("app-sidebar");
+    const savedSidebar = localStorage.getItem("autokal_sidebar");
+    if (sidebarEl && savedSidebar === "collapsed") {
+      sidebarEl.classList.add("collapsed");
+    } else if (sidebarEl && savedSidebar === "expanded") {
+      sidebarEl.classList.add("user-expanded");
+    }
+    if ($("btn-sidebar-toggle") && sidebarEl) {
+      $("btn-sidebar-toggle").onclick = () => {
+        const isAutoCompact = window.innerWidth <= 1140 && window.innerWidth > 900 && !sidebarEl.classList.contains("user-expanded");
+        if (sidebarEl.classList.contains("collapsed") || isAutoCompact) {
+          sidebarEl.classList.remove("collapsed");
+          sidebarEl.classList.add("user-expanded");
+          localStorage.setItem("autokal_sidebar", "expanded");
+        } else {
+          sidebarEl.classList.add("collapsed");
+          sidebarEl.classList.remove("user-expanded");
+          localStorage.setItem("autokal_sidebar", "collapsed");
+        }
+      };
+    }
+
+    // Draggable Split Resizer for Dynamic Screen Ratios
+    const savedInspectorW = localStorage.getItem("autokal_inspector_w");
+    if (savedInspectorW && Number(savedInspectorW) >= 280 && Number(savedInspectorW) <= 680) {
+      document.documentElement.style.setProperty("--inspector-w", `${Number(savedInspectorW)}px`);
+    }
+    const resizer = $("dialer-resizer");
+    if (resizer) {
+      let dragging = false;
+      resizer.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        dragging = true;
+        resizer.classList.add("dragging");
+        document.body.style.cursor = "col-resize";
+        document.body.style.userSelect = "none";
+      });
+      window.addEventListener("mousemove", (e) => {
+        if (!dragging) return;
+        const maxW = Math.min(620, Math.floor(window.innerWidth * 0.52));
+        const nextW = Math.max(290, Math.min(maxW, Math.round(window.innerWidth - e.clientX - 14)));
+        document.documentElement.style.setProperty("--inspector-w", `${nextW}px`);
+        localStorage.setItem("autokal_inspector_w", String(nextW));
+      });
+      window.addEventListener("mouseup", () => {
+        if (!dragging) return;
+        dragging = false;
+        resizer.classList.remove("dragging");
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+      });
+      resizer.addEventListener("dblclick", () => {
+        document.documentElement.style.removeProperty("--inspector-w");
+        localStorage.removeItem("autokal_inspector_w");
+      });
+    }
+
+    // Portrait / Narrow Screen Pane Switcher (Leads List <-> Call & Wrap-Up)
+    function setMobilePane(pane) {
+      const split = $("dialer-split");
+      if (!split) return;
+      split.classList.toggle("pane-leads", pane === "leads");
+      split.classList.toggle("pane-inspector", pane === "inspector");
+      document.querySelectorAll("#mobile-pane-tabs .mobile-pane-tab").forEach((b) => {
+        b.classList.toggle("active", b.dataset.pane === pane);
+      });
+    }
+    if ($("mobile-pane-tabs")) {
+      $("mobile-pane-tabs").onclick = (e) => {
+        const btn = e.target.closest(".mobile-pane-tab");
+        if (btn) setMobilePane(btn.dataset.pane);
+      };
+    }
+    // Auto-switch to Inspector pane when tapping quick-call on narrow/portrait screens
+    $("leads-tbody").addEventListener("click", (e) => {
+      if (e.target.closest("[data-quick-call]") && (window.innerWidth <= 900 || window.innerWidth / window.innerHeight <= 0.8)) {
+        setMobilePane("inspector");
+      }
+    });
 
     // Sheet Tools Dropdown Menu
     if ($("btn-sheet-tools") && $("sheet-tools-menu")) {
