@@ -240,6 +240,69 @@
     }, delayMs);
   }
 
+  let activeRequests = 0;
+  let progressTimer = null;
+
+  function beginTopProgress(path) {
+    if (path.startsWith("/api/sync")) return false;
+    activeRequests++;
+    if (activeRequests === 1) {
+      clearTimeout(progressTimer);
+      progressTimer = setTimeout(() => {
+        if (activeRequests > 0 && $("top-progress")) {
+          $("top-progress").classList.add("active");
+        }
+      }, 90);
+    }
+    return true;
+  }
+
+  function endTopProgress(tracked) {
+    if (!tracked) return;
+    activeRequests = Math.max(0, activeRequests - 1);
+    if (activeRequests === 0) {
+      clearTimeout(progressTimer);
+      if ($("top-progress")) $("top-progress").classList.remove("active");
+    }
+  }
+
+  function hideBootLoader() {
+    const el = $("app-loader");
+    if (!el || el.classList.contains("fade-out")) return;
+    el.classList.add("fade-out");
+    setTimeout(() => el.classList.add("hidden"), 300);
+  }
+
+  function renderTableSkeleton() {
+    const tbody = $("leads-tbody");
+    if (!tbody) return;
+    const isAdmin = isAdminUser();
+    const widths = [
+      ["68%", "44%"],
+      ["54%", "38%"],
+      ["74%", "52%"],
+      ["60%", "40%"],
+      ["64%", "46%"],
+    ];
+    tbody.innerHTML = widths
+      .map(
+        ([w1, w2]) => `
+          <tr class="skel-row">
+            <td class="col-check"></td>
+            <td class="col-sl"><div class="skel-bar" style="width:22px"></div></td>
+            <td><div class="skel-bar" style="width:${w1}"></div><div class="skel-bar sm" style="width:${w2}"></div></td>
+            <td><div class="skel-bar" style="width:94px"></div></td>
+            ${isAdmin ? '<td><div class="skel-bar" style="width:66px"></div></td>' : ""}
+            <td><div class="skel-bar" style="width:72px"></div></td>
+            <td class="col-num"><div class="skel-bar" style="width:26px;margin:auto"></div></td>
+            <td><div class="skel-bar" style="width:84%"></div></td>
+            <td class="col-actions"><div class="skel-bar" style="width:32px;margin-left:auto"></div></td>
+          </tr>
+        `
+      )
+      .join("");
+  }
+
   async function api(path, options = {}, retryRefresh = true) {
     // Sync latest token from localStorage in case another tab refreshed it
     const storedTok = localStorage.getItem("autokal_token") || "";
@@ -262,7 +325,13 @@
     if (fetchOptions.body && !(fetchOptions.body instanceof FormData) && !headers["Content-Type"]) {
       headers["Content-Type"] = "application/json";
     }
-    const resp = await fetch(path, { ...fetchOptions, headers });
+    const trackedProgress = beginTopProgress(path);
+    let resp;
+    try {
+      resp = await fetch(path, { ...fetchOptions, headers });
+    } finally {
+      endTopProgress(trackedProgress);
+    }
     if (resp.status === 401 && retryRefresh && (state.refreshToken || localStorage.getItem("autokal_refresh"))) {
       const status = await tryRefreshSession(usedToken, false);
       if (status === "ok") return api(path, options, false);
@@ -392,6 +461,7 @@
   function showAuth() {
     $("app-shell").classList.add("hidden");
     $("auth-screen").classList.remove("hidden");
+    hideBootLoader();
   }
 
   function setAuthMode(mode) {
@@ -620,6 +690,7 @@
 
     $("auth-screen").classList.add("hidden");
     $("app-shell").classList.remove("hidden");
+    hideBootLoader();
 
     if (data.leads_page) {
       state.leads = data.leads_page.leads || [];
@@ -1457,6 +1528,8 @@
     const cached = !forceFresh ? memCache.leads.get(cacheKey) : null;
     if (cached && Date.now() - cached.ts < 60000) {
       applyLeadsRes(cached.leads, cached.total, true);
+    } else if (!state.leads.length) {
+      renderTableSkeleton();
     }
 
     try {

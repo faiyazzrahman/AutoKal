@@ -1,5 +1,5 @@
 /* AutoKal Service Worker — Instant App Shell Cache (Stale-While-Revalidate) */
-const CACHE_NAME = "autokal-shell-v3";
+const CACHE_NAME = "autokal-shell-v4";
 const SHELL_ASSETS = [
   "/",
   "/static/styles.css",

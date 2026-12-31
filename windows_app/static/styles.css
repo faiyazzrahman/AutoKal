@@ -2065,3 +2065,177 @@ kbd {
   gap: 8px;
   flex-wrap: wrap;
 }
+
+/* ── Sleek Ultra-Light Glass Loading Animations (GPU-only, zero deps) ─────── */
+
+/* 1. Hairline Liquid-Glass Top Progress Bar */
+.top-progress {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2.5px;
+  z-index: 999;
+  pointer-events: none;
+  opacity: 0;
+  overflow: hidden;
+  transition: opacity 0.2s ease;
+}
+.top-progress.active {
+  opacity: 1;
+}
+.top-progress::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 42%;
+  background: linear-gradient(90deg, transparent, #6366f1 30%, #38bdf8 65%, #10b981 90%, transparent);
+  box-shadow: 0 0 12px rgba(99, 102, 241, 0.55);
+  border-radius: 999px;
+  will-change: transform;
+  animation: topGlide 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+@keyframes topGlide {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(350%); }
+}
+
+/* 2. Frosted Glass Boot Loader Overlay */
+.app-loader {
+  position: fixed;
+  inset: 0;
+  z-index: 500;
+  display: grid;
+  place-items: center;
+  background: var(--bg-mesh);
+  background-color: var(--bg);
+  opacity: 1;
+  transition: opacity 0.28s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.28s ease;
+}
+.app-loader.fade-out {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.loader-glass {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: 28px 36px 24px;
+  border-radius: 24px;
+  background: var(--glass-strong);
+  backdrop-filter: blur(22px) saturate(165%);
+  -webkit-backdrop-filter: blur(22px) saturate(165%);
+  border: 1px solid var(--border);
+  box-shadow: inset 0 1px 0 var(--glass-highlight), var(--shadow-lg);
+}
+
+.loader-orb {
+  position: relative;
+  width: 68px;
+  height: 68px;
+  display: grid;
+  place-items: center;
+}
+
+.loader-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: conic-gradient(from 0deg, transparent 0deg, transparent 190deg, #6366f1 275deg, #38bdf8 330deg, #10b981 360deg);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2.5px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2.5px));
+  will-change: transform;
+  animation: orbSpin 1.05s linear infinite;
+}
+.loader-ring-2 {
+  inset: -6px;
+  opacity: 0.35;
+  background: conic-gradient(from 180deg, transparent 0deg, transparent 220deg, #38bdf8 310deg, #a855f7 360deg);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 1.5px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 1.5px));
+  animation: orbSpinReverse 1.9s linear infinite;
+}
+
+.loader-logo {
+  width: 46px;
+  height: 46px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, #4f46e5, #0ea5e9 58%, #10b981);
+  color: #fff;
+  font-weight: 800;
+  font-size: 16px;
+  letter-spacing: 0.5px;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 8px 20px rgba(79, 70, 229, 0.3);
+  will-change: transform;
+  animation: logoBreathe 1.8s ease-in-out infinite;
+}
+
+.loader-text {
+  font-weight: 800;
+  font-size: 14px;
+  letter-spacing: 0.4px;
+  color: var(--text);
+}
+
+.loader-track {
+  width: 112px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+  position: relative;
+}
+.loader-bar {
+  position: absolute;
+  inset: 0;
+  width: 46%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #6366f1, #38bdf8, #10b981);
+  will-change: transform;
+  animation: topGlide 1.1s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes orbSpin {
+  to { transform: rotate(360deg); }
+}
+@keyframes orbSpinReverse {
+  to { transform: rotate(-360deg); }
+}
+@keyframes logoBreathe {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.055); }
+}
+
+/* 3. Lightweight Glass Shimmer Skeleton Rows (for uncached table loads) */
+.skel-row td {
+  padding: 12px 11px !important;
+  pointer-events: none;
+}
+.skel-bar {
+  height: 11px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    var(--glass-subtle) 25%,
+    var(--glass-strong) 50%,
+    var(--glass-subtle) 75%
+  );
+  background-size: 220% 100%;
+  animation: skelSweep 1.25s ease-in-out infinite;
+}
+.skel-bar.sm { height: 8px; margin-top: 6px; opacity: 0.7; }
+@keyframes skelSweep {
+  0% { background-position: 180% 0; }
+  100% { background-position: -40% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .loader-ring, .loader-ring-2, .loader-logo, .loader-bar, .top-progress::before, .skel-bar {
+    animation: none !important;
+  }
+}

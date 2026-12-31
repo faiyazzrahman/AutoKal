@@ -7,6 +7,22 @@
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
+  <!-- Ultra-Light Liquid Shimmer Top Progress Bar -->
+  <div id="top-progress" class="top-progress" aria-hidden="true"></div>
+
+  <!-- Sleek Lightweight Glass Boot Loader (auto-dismisses in <220ms on hydration/auth) -->
+  <div id="app-loader" class="app-loader" role="status" aria-live="polite" aria-label="Loading AutoKal">
+    <div class="loader-glass">
+      <div class="loader-orb">
+        <span class="loader-ring"></span>
+        <span class="loader-ring loader-ring-2"></span>
+        <span class="loader-logo">AK</span>
+      </div>
+      <div class="loader-text">AutoKal</div>
+      <div class="loader-track"><span class="loader-bar"></span></div>
+    </div>
+  </div>
+
   <!-- Auth Overlay -->
   <div id="auth-screen" class="auth-overlay hidden">
     <div class="auth-card">
