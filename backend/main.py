@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -2842,16 +2842,258 @@ async def update_call_log(
 
 # ── Live Analytics Dashboard ──────────────────────────────────────────────────
 
+def _iso_to_local_date(iso_str: str | None, tz_offset_minutes: int = 0) -> str | None:
+    """Convert an ISO-8601 timestamp string to a local YYYY-MM-DD date string.
+
+    `tz_offset_minutes` follows JS `Date.prototype.getTimezoneOffset()` convention
+    (UTC - Local in minutes, e.g., -360 for UTC+06:00).
+    """
+    if not iso_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        local_dt = dt.astimezone(timezone.utc) - timedelta(minutes=tz_offset_minutes)
+        return local_dt.date().isoformat()
+    except Exception:
+        return str(iso_str)[:10] if len(str(iso_str)) >= 10 else None
+
+
+def _person_key_for_call(
+    lead_id: Any,
+    phone_number: Any,
+    phone_to_lead: dict[str, int] | None = None,
+) -> str | None:
+    """Return a canonical per-person key so multiple dial attempts to the same person count once."""
+    if lead_id is not None:
+        try:
+            return f"lead:{int(lead_id)}"
+        except (TypeError, ValueError):
+            pass
+    digits = "".join(ch for ch in str(phone_number or "") if ch.isdigit())
+    if not digits:
+        return None
+    canon = digits[-10:] if len(digits) >= 10 else digits
+    if phone_to_lead and canon in phone_to_lead:
+        return f"lead:{phone_to_lead[canon]}"
+    return f"phone:{canon}"
+
+
+def _build_daily_phase_progress(
+    phases_list: list[dict[str, Any]],
+    all_pl: list[dict[str, Any]],
+    all_logs: list[dict[str, Any]],
+    profile_map: dict[str, dict[str, Any]],
+    tz_offset_minutes: int,
+    today_local_str: str,
+) -> list[dict[str, Any]]:
+    """Build day-wise unique-person calling progress for each phase.
+
+    Deduplicates multiple call attempts to the same person on the same day,
+    and tracks new vs repeat persons across days so cumulative phase coverage
+    never double-counts retried numbers.
+    """
+    enrolled_by_phase: dict[int, int] = {}
+    pl_by_phase_lead: dict[int, dict[int, dict[str, Any]]] = {}
+    phone_to_lead_by_phase: dict[int, dict[str, int]] = {}
+
+    for pl in all_pl:
+        pid_raw = pl.get("phase_id")
+        if pid_raw is None:
+            continue
+        pid = int(pid_raw)
+        enrolled_by_phase[pid] = enrolled_by_phase.get(pid, 0) + 1
+        lid_raw = pl.get("lead_id")
+        if lid_raw is not None:
+            lid = int(lid_raw)
+            pl_by_phase_lead.setdefault(pid, {})[lid] = pl
+            lead_obj = pl.get("lead") or {}
+            num_digits = "".join(ch for ch in str(lead_obj.get("number") or "") if ch.isdigit())
+            if num_digits:
+                canon = num_digits[-10:] if len(num_digits) >= 10 else num_digits
+                phone_to_lead_by_phase.setdefault(pid, {})[canon] = lid
+
+    logs_by_phase: dict[int, list[dict[str, Any]]] = {}
+    for lg in all_logs:
+        pid_raw = lg.get("phase_id")
+        if pid_raw is None:
+            continue
+        logs_by_phase.setdefault(int(pid_raw), []).append(lg)
+
+    def _caller_name(uid: str) -> str:
+        prof = profile_map.get(uid) or {}
+        return prof.get("full_name") or prof.get("email") or uid[:8]
+
+    result: list[dict[str, Any]] = []
+    for p in phases_list:
+        pid = int(p["id"])
+        enrolled = enrolled_by_phase.get(pid, 0)
+        pl_map = pl_by_phase_lead.get(pid, {})
+        phone_map = phone_to_lead_by_phase.get(pid, {})
+        day_buckets: dict[str, dict[str, Any]] = {}
+
+        def _ensure_day(day_str: str) -> dict[str, Any]:
+            return day_buckets.setdefault(
+                day_str,
+                {
+                    "persons": set(),
+                    "connected": set(),
+                    "interested": set(),
+                    "completed": set(),
+                    "raw_attempts": 0,
+                    "talk_seconds": 0,
+                    "callers": {},
+                },
+            )
+
+        for lg in logs_by_phase.get(pid, []):
+            day_str = _iso_to_local_date(lg.get("started_at"), tz_offset_minutes)
+            if not day_str:
+                continue
+            pkey = _person_key_for_call(lg.get("lead_id"), lg.get("phone_number"), phone_map)
+            if not pkey:
+                continue
+            box = _ensure_day(day_str)
+            box["persons"].add(pkey)
+            box["raw_attempts"] += 1
+            dur = int(lg.get("duration_seconds") or 0)
+            box["talk_seconds"] += dur
+            if dur > 0:
+                box["connected"].add(pkey)
+
+            lead_status = ""
+            if lg.get("lead_id") is not None:
+                try:
+                    lead_status = (pl_map.get(int(lg["lead_id"])) or {}).get("call_status") or ""
+                except (TypeError, ValueError):
+                    lead_status = ""
+            disp = lg.get("disposition") or lead_status
+            if disp in ("Interested", "Admitted"):
+                box["interested"].add(pkey)
+            if disp in COMPLETED_STATUSES or lead_status in COMPLETED_STATUSES:
+                box["completed"].add(pkey)
+
+            uid = lg.get("user_id")
+            if uid:
+                box["callers"].setdefault(str(uid), set()).add(pkey)
+
+        # Fallback: include phase_leads with last_called_at not present in call_logs for that day
+        for lid, pl in pl_map.items():
+            last_called = pl.get("last_called_at")
+            if not last_called:
+                continue
+            day_str = _iso_to_local_date(last_called, tz_offset_minutes)
+            if not day_str:
+                continue
+            pkey = f"lead:{lid}"
+            existing_box = day_buckets.get(day_str)
+            if existing_box and pkey in existing_box["persons"]:
+                continue
+            box = _ensure_day(day_str)
+            box["persons"].add(pkey)
+            st = pl.get("call_status") or ""
+            if st in ("Interested", "Admitted"):
+                box["interested"].add(pkey)
+            if st in COMPLETED_STATUSES:
+                box["completed"].add(pkey)
+            uid = pl.get("assigned_to")
+            if uid:
+                box["callers"].setdefault(str(uid), set()).add(pkey)
+
+        seen_in_phase: set[str] = set()
+        days_asc: list[dict[str, Any]] = []
+        for day_str in sorted(day_buckets.keys()):
+            box = day_buckets[day_str]
+            persons: set[str] = box["persons"]
+            new_persons = len(persons - seen_in_phase)
+            repeat_persons = len(persons & seen_in_phase)
+            seen_in_phase.update(persons)
+            cumulative_unique = len(seen_in_phase)
+            cumulative_pct = (
+                min(100.0, round((cumulative_unique / enrolled) * 100, 1))
+                if enrolled
+                else 0.0
+            )
+            callers_list = sorted(
+                [
+                    {
+                        "user_id": uid,
+                        "name": _caller_name(uid),
+                        "unique_persons": len(pset),
+                    }
+                    for uid, pset in box["callers"].items()
+                ],
+                key=lambda x: (-x["unique_persons"], x["name"]),
+            )
+            days_asc.append(
+                {
+                    "date": day_str,
+                    "unique_persons": len(persons),
+                    "new_persons": new_persons,
+                    "repeat_persons": repeat_persons,
+                    "connected_persons": len(box["connected"]),
+                    "interested_persons": len(box["interested"]),
+                    "completed_persons": len(box["completed"]),
+                    "cumulative_unique": cumulative_unique,
+                    "cumulative_pct": cumulative_pct,
+                    "raw_attempts": box["raw_attempts"],
+                    "talk_seconds": box["talk_seconds"],
+                    "callers": callers_list,
+                }
+            )
+
+        active_days = len(days_asc)
+        total_unique = len(seen_in_phase)
+        today_unique = len((day_buckets.get(today_local_str) or {}).get("persons", set()))
+        avg_per_day = (
+            round(sum(d["unique_persons"] for d in days_asc) / active_days, 1)
+            if active_days
+            else 0.0
+        )
+        coverage_pct = (
+            min(100.0, round((total_unique / enrolled) * 100, 1))
+            if enrolled
+            else 0.0
+        )
+        total_attempts = sum(d["raw_attempts"] for d in days_asc)
+
+        result.append(
+            {
+                "phase_id": pid,
+                "phase_number": p.get("phase_number", 1),
+                "name": p.get("name") or f"Phase {p.get('phase_number', 1)}",
+                "status": p.get("status") or "active",
+                "color": p.get("color") or "#4f46e5",
+                "enrolled": enrolled,
+                "total_unique_persons": total_unique,
+                "today_unique_persons": today_unique,
+                "active_days": active_days,
+                "avg_per_day": avg_per_day,
+                "coverage_pct": coverage_pct,
+                "total_attempts": total_attempts,
+                "days": list(reversed(days_asc)),
+            }
+        )
+
+    return result
+
+
 @app.get("/api/analytics/summary")
 async def analytics_summary(
     phase_id: int | None = None,
+    tz_offset: int = Query(default=0, ge=-840, le=840),
     auth: AuthContext = Depends(get_auth),
 ) -> dict[str, Any]:
+    ck = f"analytics:{auth.user_id}:{auth.role}:{phase_id}:{tz_offset}"
+    cached = data_cache.get(ck)
+    if cached is not None:
+        return cached
     try:
         if phase_id is not None:
             an_pl_params: dict[str, str] = {
                 "phase_id": f"eq.{phase_id}",
-                "select": "id,lead_id,assigned_to,call_status,attempts,next_followup_at,last_called_at,lead:leads!inner(coaching_center,school,grade,group_name,number_status,duplicate_number)",
+                "select": "id,lead_id,assigned_to,call_status,attempts,next_followup_at,last_called_at,lead:leads!inner(coaching_center,school,grade,group_name,number,number_status,duplicate_number)",
             }
             if not auth.is_admin:
                 an_pl_params["assigned_to"] = f"eq.{auth.user_id}"
@@ -2863,6 +3105,7 @@ async def analytics_summary(
                     "school": (r.get("lead") or {}).get("school") or "",
                     "grade": (r.get("lead") or {}).get("grade") or "",
                     "group_name": (r.get("lead") or {}).get("group_name") or "",
+                    "number": (r.get("lead") or {}).get("number") or "",
                     "number_status": (r.get("lead") or {}).get("number_status") or "",
                     "duplicate_number": bool((r.get("lead") or {}).get("duplicate_number")),
                     "call_status": r.get("call_status") or "Pending",
@@ -2878,19 +3121,22 @@ async def analytics_summary(
                 auth.token,
                 "leads",
                 {
-                    "select": "id,coaching_center,school,grade,group_name,number_status,duplicate_number,call_status,attempts,assigned_to,next_followup_at,last_called_at",
+                    "select": "id,coaching_center,school,grade,group_name,number,number_status,duplicate_number,call_status,attempts,assigned_to,next_followup_at,last_called_at",
                 },
             )
 
         log_params: dict[str, str] = {
-            "select": "id,user_id,state,started_at,duration_seconds,disposition,phase_id",
+            "select": "id,user_id,lead_id,phone_number,state,started_at,duration_seconds,disposition,phase_id,phase_lead_id",
             "order": "started_at.desc,id.desc",
         }
-        if phase_id is not None:
-            log_params["phase_id"] = f"eq.{phase_id}"
         if not auth.is_admin:
             log_params["user_id"] = f"eq.{auth.user_id}"
-        logs = await sb.select_all(auth.token, "call_logs", log_params)
+        all_logs = await sb.select_all(auth.token, "call_logs", log_params)
+        logs = (
+            [l for l in all_logs if l.get("phase_id") is not None and int(l["phase_id"]) == int(phase_id)]
+            if phase_id is not None
+            else all_logs
+        )
 
         # Phase-level comparison across all non-archived phases
         phases_list, _ = await sb.select(
@@ -2898,7 +3144,9 @@ async def analytics_summary(
             "call_phases",
             {"select": "id,name,phase_number,status,color", "status": "neq.archived", "order": "phase_number.asc,created_at.desc"},
         )
-        all_pl_params: dict[str, str] = {"select": "phase_id,call_status,attempts"}
+        all_pl_params: dict[str, str] = {
+            "select": "phase_id,lead_id,assigned_to,call_status,attempts,last_called_at,lead:leads(number)",
+        }
         if not auth.is_admin:
             all_pl_params["assigned_to"] = f"eq.{auth.user_id}"
         all_pl = await sb.select_all(auth.token, "phase_leads", all_pl_params)
@@ -2937,7 +3185,16 @@ async def analytics_summary(
         profile_map = {p["id"]: p for p in profiles}
 
         now = datetime.now(timezone.utc)
-        today_str = now.date().isoformat()
+        today_local_str = (now - timedelta(minutes=tz_offset)).date().isoformat()
+
+        daily_progress_by_phase = _build_daily_phase_progress(
+            phases_list=phases_list,
+            all_pl=all_pl,
+            all_logs=all_logs,
+            profile_map=profile_map,
+            tz_offset_minutes=tz_offset,
+            today_local_str=today_local_str,
+        )
 
         total_leads = len(leads)
         valid_numbers = sum(1 for r in leads if r.get("number_status") == "Valid")
@@ -2949,6 +3206,7 @@ async def analytics_summary(
         pending = sum(1 for r in leads if r.get("call_status") == "Pending")
 
         due_followups = 0
+        scoped_phone_to_lead: dict[str, int] = {}
         for r in leads:
             nf = r.get("next_followup_at")
             if nf:
@@ -2957,10 +3215,33 @@ async def analytics_summary(
                         due_followups += 1
                 except Exception:
                     pass
+            num_digits = "".join(ch for ch in str(r.get("number") or "") if ch.isdigit())
+            if num_digits and r.get("id") is not None:
+                canon = num_digits[-10:] if len(num_digits) >= 10 else num_digits
+                scoped_phone_to_lead[canon] = int(r["id"])
 
-        calls_today = sum(
-            1 for l in logs if (l.get("started_at") or "").startswith(today_str)
-        )
+        calls_today = 0
+        persons_today_set: set[str] = set()
+        total_unique_persons_set: set[str] = set()
+        for l in logs:
+            d_str = _iso_to_local_date(l.get("started_at"), tz_offset)
+            pkey = _person_key_for_call(l.get("lead_id"), l.get("phone_number"), scoped_phone_to_lead)
+            if pkey:
+                total_unique_persons_set.add(pkey)
+            if d_str == today_local_str:
+                calls_today += 1
+                if pkey:
+                    persons_today_set.add(pkey)
+        for r in leads:
+            lc = r.get("last_called_at")
+            if lc and r.get("id") is not None:
+                pkey = f"lead:{int(r['id'])}"
+                total_unique_persons_set.add(pkey)
+                if _iso_to_local_date(lc, tz_offset) == today_local_str:
+                    persons_today_set.add(pkey)
+
+        persons_called_today = len(persons_today_set)
+        total_unique_persons_called = len(total_unique_persons_set)
         total_talk_seconds = sum(int(l.get("duration_seconds") or 0) for l in logs)
         connected_calls = sum(
             1 for l in logs if int(l.get("duration_seconds") or 0) > 0
@@ -3009,8 +3290,9 @@ async def analytics_summary(
                 by_caller[uid]["interested"] += 1
             by_caller[uid]["attempts"] += int(r.get("attempts") or 0)
 
-        return {
+        res = {
             "phase_id": phase_id,
+            "today_date": today_local_str,
             "kpis": {
                 "total_leads": total_leads,
                 "valid_numbers": valid_numbers,
@@ -3021,12 +3303,15 @@ async def analytics_summary(
                 "interested": interested,
                 "admitted": admitted,
                 "due_followups": due_followups,
+                "persons_called_today": persons_called_today,
+                "total_unique_persons_called": total_unique_persons_called,
                 "calls_today": calls_today,
                 "connected_calls": connected_calls,
                 "total_calls": len(logs),
                 "total_talk_seconds": total_talk_seconds,
             },
             "by_phase": by_phase,
+            "daily_progress_by_phase": daily_progress_by_phase,
             "by_status": by_status,
             "by_school": [
                 {"school": k, **v}
@@ -3038,6 +3323,8 @@ async def analytics_summary(
                 by_caller.values(), key=lambda x: (-x["interested"], -x["called"])
             ),
         }
+        data_cache.set(ck, res, ttl_seconds=15.0)
+        return res
     except SupabaseAPIError as exc:
         raise _handle_sb_error(exc)
 

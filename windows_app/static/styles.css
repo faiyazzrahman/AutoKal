@@ -1541,6 +1541,128 @@ kbd {
 .bar-track { height: 8px; border-radius: var(--radius-pill); background: var(--glass-subtle); border: 1px solid var(--border); overflow: hidden; }
 .bar-fill { height: 100%; border-radius: var(--radius-pill); background: linear-gradient(90deg, var(--accent), var(--green-bright)); }
 
+/* Day-Wise Phase Progress Tracker */
+.daily-tracker-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.daily-tracker-head h3 { margin: 0 0 2px; }
+.daily-tracker-head p { margin: 0; }
+
+.daily-summary-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.daily-stat-pill {
+  background: var(--glass-subtle);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 10px 12px;
+}
+.daily-stat-lbl {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--text-dim);
+}
+.daily-stat-val {
+  font-size: 19px;
+  font-weight: 800;
+  margin-top: 3px;
+  letter-spacing: -0.3px;
+}
+.daily-stat-sub {
+  font-size: 11px;
+  color: var(--text-dim);
+  margin-top: 2px;
+}
+
+.daily-bars-wrap {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  overflow-x: auto;
+  padding: 12px 10px 8px;
+  margin-bottom: 14px;
+  background: var(--glass-subtle);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  min-height: 148px;
+}
+.daily-bar-col {
+  flex: 1 0 54px;
+  max-width: 84px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+}
+.daily-bar-count {
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--text);
+}
+.daily-bar-track {
+  width: 28px;
+  height: 86px;
+  border-radius: 8px;
+  background: var(--bg-soft, rgba(128, 128, 160, 0.12));
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: flex-end;
+  overflow: hidden;
+}
+.daily-bar-fill {
+  width: 100%;
+  border-radius: 7px 7px 0 0;
+  min-height: 4px;
+  transition: height 0.25s ease;
+  position: relative;
+}
+.daily-bar-date {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.daily-bar-col.is-today .daily-bar-date {
+  color: var(--accent-text);
+  font-weight: 800;
+}
+
+.daily-table-wrap {
+  overflow-x: auto;
+}
+.daily-prog-cell {
+  min-width: 150px;
+}
+.daily-prog-cell .bar-track {
+  margin-top: 4px;
+  height: 6px;
+}
+.daily-caller-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.daily-caller-chip {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--glass-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
 .cards-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));

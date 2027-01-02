@@ -844,6 +844,121 @@ def test_caching_gzip_sw_and_bootstrap_endpoint(monkeypatch):
         app.dependency_overrides.pop(get_auth, None)
 
 
+def test_daily_phase_progress_counts_unique_persons_not_attempts(monkeypatch):
+    """Day-wise phase tracker must count unique persons per day (deduplicating repeated attempts)."""
+    from fastapi.testclient import TestClient
+    import backend.main as main_mod
+    from backend.main import AuthContext, app, get_auth
+
+    fake_phases = [
+        {"id": 1, "name": "Phase 1 — Initial", "phase_number": 1, "status": "active", "color": "#4f46e5"},
+        {"id": 2, "name": "Phase 2 — Follow-Up", "phase_number": 2, "status": "active", "color": "#10b981"},
+    ]
+    fake_leads = [
+        {"id": 101, "name": "A", "number": "01711000101", "number_status": "Valid", "call_status": "Interested", "attempts": 5, "assigned_to": "u-1", "school": "Ideal", "grade": "Class 9", "coaching_center": "Diction"},
+        {"id": 102, "name": "B", "number": "01711000102", "number_status": "Valid", "call_status": "No Answer", "attempts": 1, "assigned_to": "u-1", "school": "Ideal", "grade": "Class 9", "coaching_center": "Diction"},
+        {"id": 103, "name": "C", "number": "01711000103", "number_status": "Valid", "call_status": "Callback", "attempts": 1, "assigned_to": "u-2", "school": "Ideal", "grade": "Class 10", "coaching_center": "Diction"},
+        {"id": 104, "name": "D", "number": "01711000104", "number_status": "Valid", "call_status": "Pending", "attempts": 0, "assigned_to": "u-2", "school": "Ideal", "grade": "Class 10", "coaching_center": "Diction"},
+    ]
+    fake_phase_leads = [
+        {"id": 1, "phase_id": 1, "lead_id": 101, "assigned_to": "u-1", "call_status": "Interested", "attempts": 5, "last_called_at": "2027-01-01T10:00:00+00:00", "lead": fake_leads[0]},
+        {"id": 2, "phase_id": 1, "lead_id": 102, "assigned_to": "u-1", "call_status": "No Answer", "attempts": 1, "last_called_at": "2026-12-31T08:00:00+00:00", "lead": fake_leads[1]},
+        {"id": 3, "phase_id": 1, "lead_id": 103, "assigned_to": "u-2", "call_status": "Callback", "attempts": 1, "last_called_at": "2027-01-01T11:00:00+00:00", "lead": fake_leads[2]},
+        {"id": 4, "phase_id": 1, "lead_id": 104, "assigned_to": "u-2", "call_status": "Pending", "attempts": 0, "last_called_at": None, "lead": fake_leads[3]},
+        {"id": 5, "phase_id": 2, "lead_id": 101, "assigned_to": "u-1", "call_status": "Admitted", "attempts": 2, "last_called_at": "2027-01-02T05:00:00+00:00", "lead": fake_leads[0]},
+    ]
+    fake_call_logs = [
+        # Phase 1, Day 1 (2026-12-31 in UTC+6): 3 attempts to Lead 101 (incl. 1 legacy null lead_id with same number) + 1 attempt to Lead 102 -> 2 unique persons!
+        {"id": 1, "phase_id": 1, "lead_id": 101, "phone_number": "01711000101", "user_id": "u-1", "started_at": "2026-12-31T04:00:00Z", "duration_seconds": 0, "disposition": "No Answer", "state": "disconnected"},
+        {"id": 2, "phase_id": 1, "lead_id": 101, "phone_number": "01711000101", "user_id": "u-1", "started_at": "2026-12-31T05:00:00Z", "duration_seconds": 45, "disposition": "Interested", "state": "disconnected"},
+        {"id": 3, "phase_id": 1, "lead_id": None, "phone_number": "+8801711000101", "user_id": "u-1", "started_at": "2026-12-31T06:00:00Z", "duration_seconds": 10, "disposition": None, "state": "disconnected"},
+        {"id": 4, "phase_id": 1, "lead_id": 102, "phone_number": "01711000102", "user_id": "u-1", "started_at": "2026-12-31T08:00:00Z", "duration_seconds": 0, "disposition": "No Answer", "state": "disconnected"},
+        # Phase 1, Day 2 (2027-01-01 in UTC+6 — note 2026-12-31T20:00:00Z is 2027-01-01 02:00 BDT!):
+        # 2 repeat attempts to Lead 101 + 1 new attempt to Lead 103 -> 2 unique persons on Day 2 (1 new, 1 repeat, cumulative 3)!
+        {"id": 5, "phase_id": 1, "lead_id": 101, "phone_number": "01711000101", "user_id": "u-1", "started_at": "2026-12-31T20:00:00Z", "duration_seconds": 30, "disposition": "Interested", "state": "disconnected"},
+        {"id": 6, "phase_id": 1, "lead_id": 101, "phone_number": "01711000101", "user_id": "u-1", "started_at": "2027-01-01T04:00:00Z", "duration_seconds": 20, "disposition": "Interested", "state": "disconnected"},
+        {"id": 7, "phase_id": 1, "lead_id": 103, "phone_number": "01711000103", "user_id": "u-2", "started_at": "2027-01-01T05:00:00Z", "duration_seconds": 15, "disposition": "Callback", "state": "disconnected"},
+        # Phase 2, Day 3 (2027-01-02 in UTC+6): 2 attempts to Lead 101 -> 1 unique person!
+        {"id": 8, "phase_id": 2, "lead_id": 101, "phone_number": "01711000101", "user_id": "u-1", "started_at": "2027-01-02T04:00:00Z", "duration_seconds": 0, "disposition": None, "state": "disconnected"},
+        {"id": 9, "phase_id": 2, "lead_id": 101, "phone_number": "01711000101", "user_id": "u-1", "started_at": "2027-01-02T05:00:00Z", "duration_seconds": 60, "disposition": "Admitted", "state": "disconnected"},
+    ]
+    fake_profiles = [
+        {"id": "u-1", "full_name": "Nafiza", "email": "nafiza@example.com", "role": "admin"},
+        {"id": "u-2", "full_name": "Rafi", "email": "rafi@example.com", "role": "caller"},
+    ]
+
+    async def fake_select(token, table, params=None, with_count=False):
+        if table == "call_phases":
+            return fake_phases, len(fake_phases)
+        if table == "profiles":
+            return fake_profiles, len(fake_profiles)
+        return [], 0
+
+    async def fake_select_all(token, table, params=None, page_size=1000):
+        if table == "leads":
+            return fake_leads
+        if table == "phase_leads":
+            return fake_phase_leads
+        if table == "call_logs":
+            return fake_call_logs
+        return []
+
+    monkeypatch.setattr(main_mod.sb, "select", fake_select)
+    monkeypatch.setattr(main_mod.sb, "select_all", fake_select_all)
+
+    client = TestClient(app)
+    app.dependency_overrides[get_auth] = lambda: AuthContext(
+        token="admin-tok", user_id="u-1", email="nafiza@example.com",
+        profile={"id": "u-1", "full_name": "Nafiza", "role": "admin"},
+    )
+    try:
+        # tz_offset=-360 corresponds to Asia/Dhaka (UTC+6)
+        r = client.get("/api/analytics/summary?tz_offset=-360")
+        assert r.status_code == 200
+        body = r.json()
+
+        daily = {p["phase_id"]: p for p in body["daily_progress_by_phase"]}
+        assert 1 in daily and 2 in daily
+
+        p1 = daily[1]
+        assert p1["enrolled"] == 4
+        assert p1["total_unique_persons"] == 3  # leads 101, 102, 103
+        assert p1["total_attempts"] == 7        # 4 on Dec 31 + 3 on Jan 1
+        assert p1["coverage_pct"] == 75.0
+        assert p1["active_days"] == 2
+        assert p1["avg_per_day"] == 2.0
+
+        # Newest-first order: 2027-01-01 then 2026-12-31
+        d_jan1, d_dec31 = p1["days"][0], p1["days"][1]
+        assert d_dec31["date"] == "2026-12-31"
+        assert d_dec31["unique_persons"] == 2   # 3 attempts on Lead 101 + 1 on Lead 102 -> 2 persons!
+        assert d_dec31["raw_attempts"] == 4
+        assert d_dec31["new_persons"] == 2
+        assert d_dec31["repeat_persons"] == 0
+        assert d_dec31["cumulative_unique"] == 2
+        assert d_dec31["cumulative_pct"] == 50.0
+
+        assert d_jan1["date"] == "2027-01-01"
+        assert d_jan1["unique_persons"] == 2    # 2 attempts on Lead 101 + 1 on Lead 103 -> 2 persons!
+        assert d_jan1["raw_attempts"] == 3
+        assert d_jan1["new_persons"] == 1       # Only Lead 103 is new
+        assert d_jan1["repeat_persons"] == 1    # Lead 101 is a repeat from Dec 31
+        assert d_jan1["cumulative_unique"] == 3 # Cumulative stays 3 (no double count!)
+        assert d_jan1["cumulative_pct"] == 75.0
+        assert len(d_jan1["callers"]) == 2
+
+        p2 = daily[2]
+        assert p2["enrolled"] == 1
+        assert p2["total_unique_persons"] == 1
+        assert p2["total_attempts"] == 2
+        assert p2["days"][0]["date"] == "2027-01-02"
+        assert p2["days"][0]["unique_persons"] == 1
+        assert p2["days"][0]["raw_attempts"] == 2
+        assert p2["days"][0]["interested_persons"] == 1
+    finally:
+        app.dependency_overrides.pop(get_auth, None)
+
+
 
 
 

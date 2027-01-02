@@ -111,6 +111,8 @@
     activePhaseId: localStorage.getItem("autokal_phase_id") ? Number(localStorage.getItem("autokal_phase_id")) : null,
     assignPhaseId: null,
     analyticsPhaseId: null,
+    analyticsDailyPhaseId: null,
+    lastAnalyticsData: null,
     cachedFilters: { schools: [], grades: [], coaching_centers: [], groups: [] },
     enrollSelectedLeadIds: [],
     enrollStatuses: new Set(),
@@ -2676,6 +2678,7 @@
 
             <div class="phase-card-actions">
               <button class="btn btn-primary btn-xs" data-ph-open="${p.id}" type="button">▶ Open in Dialer</button>
+              <button class="btn btn-outline btn-xs" data-ph-daily="${p.id}" type="button" title="View day-wise unique person progress for this phase">📅 Daily Tracker</button>
               ${
                 isAdmin
                   ? `
@@ -3266,18 +3269,208 @@
     }
   }
 
+  function formatDayLabel(isoDate, todayDate, compact = false) {
+    if (!isoDate) return "—";
+    if (isoDate === todayDate) return compact ? "Today" : `Today • ${isoDate.slice(5)}`;
+    try {
+      const [y, m, d] = isoDate.split("-").map(Number);
+      const dt = new Date(y, m - 1, d);
+      if (todayDate) {
+        const [ty, tm, td] = todayDate.split("-").map(Number);
+        const tdt = new Date(ty, tm - 1, td);
+        const diffDays = Math.round((tdt - dt) / 86400000);
+        if (diffDays === 1) return compact ? "Yest." : `Yesterday • ${isoDate.slice(5)}`;
+      }
+      if (compact) {
+        return dt.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+      }
+      return dt.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+    } catch {
+      return isoDate;
+    }
+  }
+
+  function renderDailyPhaseTracker(data) {
+    const pillsWrap = $("daily-phase-pills");
+    const summaryWrap = $("daily-tracker-summary");
+    const chartWrap = $("daily-tracker-chart");
+    const tableWrap = $("daily-tracker-table");
+    if (!pillsWrap || !summaryWrap || !chartWrap || !tableWrap) return;
+
+    const list = data?.daily_progress_by_phase || [];
+    const todayDate = data?.today_date || new Date().toISOString().slice(0, 10);
+
+    if (!list.length) {
+      pillsWrap.innerHTML = "";
+      summaryWrap.innerHTML = "";
+      chartWrap.innerHTML = '<div class="muted small" style="margin:auto">No call phases yet.</div>';
+      tableWrap.innerHTML = "";
+      return;
+    }
+
+    // Choose active tracker phase: top filter -> user's selected pill -> most recently active phase -> latest phase
+    let selectedId = state.analyticsPhaseId || state.analyticsDailyPhaseId;
+    if (!list.some((p) => Number(p.phase_id) === Number(selectedId))) {
+      const withDays = list.filter((p) => (p.days || []).length > 0);
+      if (withDays.length) {
+        withDays.sort((a, b) => String(b.days[0].date).localeCompare(String(a.days[0].date)) || b.phase_number - a.phase_number);
+        selectedId = withDays[0].phase_id;
+      } else {
+        selectedId = list[list.length - 1].phase_id;
+      }
+    }
+    state.analyticsDailyPhaseId = Number(selectedId);
+    const activePhase = list.find((p) => Number(p.phase_id) === Number(selectedId)) || list[0];
+
+    pillsWrap.innerHTML = list
+      .map((p) => {
+        const isSel = Number(p.phase_id) === Number(activePhase.phase_id);
+        return `
+          <button class="phase-pill ${isSel ? "active" : ""}" data-daily-phase="${p.phase_id}" type="button" title="${escapeHtml(p.name)} — ${p.total_unique_persons} unique persons reached">
+            <span class="phase-dot" style="background:${escapeHtml(p.color || "#4f46e5")}"></span>
+            <span>P${p.phase_number} • ${escapeHtml(p.name)}</span>
+            <span class="p-cnt">${p.total_unique_persons}</span>
+          </button>
+        `;
+      })
+      .join("");
+
+    const remaining = Math.max(0, (activePhase.enrolled || 0) - (activePhase.total_unique_persons || 0));
+    summaryWrap.innerHTML = [
+      {
+        lbl: "Today (Unique Persons)",
+        val: `${activePhase.today_unique_persons || 0}`,
+        sub: activePhase.today_unique_persons ? "persons called today" : "no calls yet today",
+      },
+      {
+        lbl: "Phase Coverage",
+        val: `${activePhase.total_unique_persons || 0} / ${activePhase.enrolled || 0}`,
+        sub: `${activePhase.coverage_pct || 0}% reached • ${remaining} left`,
+      },
+      {
+        lbl: "Daily Average",
+        val: `${activePhase.avg_per_day || 0}`,
+        sub: `persons / active day (${activePhase.active_days || 0} days)`,
+      },
+      {
+        lbl: "Deduplicated Attempts",
+        val: `${activePhase.total_attempts || 0}`,
+        sub: `total dials → ${activePhase.total_unique_persons || 0} unique persons`,
+      },
+    ]
+      .map(
+        (s) => `
+          <div class="daily-stat-pill">
+            <div class="daily-stat-lbl">${s.lbl}</div>
+            <div class="daily-stat-val">${s.val}</div>
+            <div class="daily-stat-sub">${s.sub}</div>
+          </div>
+        `
+      )
+      .join("");
+
+    const daysDesc = activePhase.days || [];
+    if (!daysDesc.length) {
+      chartWrap.innerHTML = `<div class="muted small" style="margin:auto">No calling activity logged in <strong>${escapeHtml(activePhase.name)}</strong> yet.</div>`;
+      tableWrap.innerHTML = "";
+      return;
+    }
+
+    const daysChron = daysDesc.slice(0, 21).reverse();
+    const maxUnique = Math.max(1, ...daysChron.map((d) => d.unique_persons || 0));
+    const phaseColor = escapeHtml(activePhase.color || "var(--accent)");
+
+    chartWrap.innerHTML = daysChron
+      .map((d) => {
+        const pct = Math.max(6, Math.round(((d.unique_persons || 0) / maxUnique) * 100));
+        const isToday = d.date === todayDate;
+        const tip = `${d.date}: ${d.unique_persons} unique persons (+${d.new_persons} new${d.repeat_persons ? `, ${d.repeat_persons} retry` : ""}) from ${d.raw_attempts} dial attempts • ${d.interested_persons} interested`;
+        return `
+          <div class="daily-bar-col ${isToday ? "is-today" : ""}" title="${escapeHtml(tip)}">
+            <div class="daily-bar-count">${d.unique_persons}</div>
+            <div class="daily-bar-track">
+              <div class="daily-bar-fill" style="height:${pct}%;background:${phaseColor}"></div>
+            </div>
+            <div class="daily-bar-date">${escapeHtml(formatDayLabel(d.date, todayDate, true))}</div>
+          </div>
+        `;
+      })
+      .join("");
+
+    tableWrap.innerHTML = `
+      <table class="leads-table">
+        <thead>
+          <tr>
+            <th>Date</th>
+            <th>Persons Called</th>
+            <th>New / Retry</th>
+            <th>Connected</th>
+            <th>Interested</th>
+            <th>Phase Progress (Cumulative)</th>
+            <th>Callers (Unique Persons)</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${daysDesc
+            .map((d) => {
+              const attemptsNote =
+                d.raw_attempts > d.unique_persons
+                  ? `<div class="muted small">${d.raw_attempts} attempts</div>`
+                  : "";
+              const newRetryHtml = `
+                <span class="badge badge-valid">+${d.new_persons} new</span>
+                ${d.repeat_persons ? `<span class="badge badge-manual">${d.repeat_persons} retry</span>` : ""}
+              `;
+              const callersHtml = (d.callers || []).length
+                ? `<div class="daily-caller-chips">${d.callers
+                    .map((c) => `<span class="daily-caller-chip">${escapeHtml(c.name)}: <strong>${c.unique_persons}</strong></span>`)
+                    .join("")}</div>`
+                : '<span class="muted small">—</span>';
+              return `
+                <tr>
+                  <td><strong>${escapeHtml(formatDayLabel(d.date, todayDate, false))}</strong></td>
+                  <td>
+                    <strong>${d.unique_persons}</strong> <span class="muted small">persons</span>
+                    ${attemptsNote}
+                  </td>
+                  <td>${newRetryHtml}</td>
+                  <td>
+                    <strong>${d.connected_persons}</strong>
+                    <div class="muted small">${formatDuration(d.talk_seconds || 0)}</div>
+                  </td>
+                  <td>${d.interested_persons ? `<span class="badge badge-valid">${d.interested_persons}</span>` : '<span class="muted">0</span>'}</td>
+                  <td class="daily-prog-cell">
+                    <div class="small"><strong>${d.cumulative_unique}</strong> / ${activePhase.enrolled} (${d.cumulative_pct}%)</div>
+                    <div class="bar-track"><div class="bar-fill" style="width:${d.cumulative_pct}%;background:${phaseColor}"></div></div>
+                  </td>
+                  <td>${callersHtml}</td>
+                </tr>
+              `;
+            })
+            .join("")}
+        </tbody>
+      </table>
+    `;
+  }
+
   async function loadAnalyticsView() {
     try {
-      const qs = state.analyticsPhaseId ? `?phase_id=${state.analyticsPhaseId}` : "";
-      const data = await api(`/api/analytics/summary${qs}`);
+      const tzOffset = new Date().getTimezoneOffset();
+      const params = new URLSearchParams();
+      if (state.analyticsPhaseId) params.set("phase_id", String(state.analyticsPhaseId));
+      params.set("tz_offset", String(tzOffset));
+      const data = await api(`/api/analytics/summary?${params.toString()}`);
+      state.lastAnalyticsData = data;
       const k = data.kpis;
       const conv = k.total_leads ? ((k.interested / k.total_leads) * 100).toFixed(1) : "0.0";
       $("nav-count-followups").textContent = String(k.due_followups || 0);
 
+      const personsToday = k.persons_called_today ?? k.calls_today;
+      const uniqueTotal = k.total_unique_persons_called ?? 0;
       $("kpi-grid").innerHTML = [
         { label: "Total Leads", val: k.total_leads, sub: `${k.valid_numbers} valid • ${k.manual_needed} manual` },
         { label: "Pending Calls", val: k.pending, sub: `${k.duplicates} duplicate numbers` },
-        { label: "Calls Today", val: k.calls_today, sub: `${k.total_calls} total logged` },
+        { label: "Persons Called Today", val: personsToday, sub: `${uniqueTotal} unique total • ${k.calls_today} attempts today` },
         { label: "Interested / Admitted", val: k.interested, sub: `${conv}% conversion (${k.admitted} admitted)` },
         { label: "Due Follow-Ups", val: k.due_followups, sub: `Talk time: ${formatDuration(k.total_talk_seconds)}` },
       ]
@@ -3291,6 +3484,8 @@
           `
         )
         .join("");
+
+      renderDailyPhaseTracker(data);
 
       const phasesData = data.by_phase || [];
       if ($("chart-phases")) {
@@ -3732,6 +3927,15 @@
           await Promise.all([loadQueueCounts(), loadLeads()]);
           return;
         }
+        const dailyBtn = e.target.closest("[data-ph-daily]");
+        if (dailyBtn) {
+          const pid = Number(dailyBtn.dataset.phDaily);
+          state.analyticsPhaseId = pid;
+          state.analyticsDailyPhaseId = pid;
+          if ($("analytics-phase-select")) $("analytics-phase-select").value = String(pid);
+          switchView("analytics");
+          return;
+        }
         const enrollBtn = e.target.closest("[data-ph-enroll]");
         if (enrollBtn) {
           openEnrollModal(Number(enrollBtn.dataset.phEnroll));
@@ -3831,7 +4035,22 @@
     if ($("analytics-phase-select")) {
       $("analytics-phase-select").onchange = (e) => {
         state.analyticsPhaseId = e.target.value ? Number(e.target.value) : null;
+        if (state.analyticsPhaseId) state.analyticsDailyPhaseId = state.analyticsPhaseId;
         loadAnalyticsView();
+      };
+    }
+    if ($("daily-phase-pills")) {
+      $("daily-phase-pills").onclick = (e) => {
+        const pill = e.target.closest("[data-daily-phase]");
+        if (!pill) return;
+        state.analyticsDailyPhaseId = Number(pill.dataset.dailyPhase);
+        if (state.analyticsPhaseId && Number(state.analyticsPhaseId) !== state.analyticsDailyPhaseId) {
+          state.analyticsPhaseId = state.analyticsDailyPhaseId;
+          if ($("analytics-phase-select")) $("analytics-phase-select").value = String(state.analyticsPhaseId);
+          loadAnalyticsView();
+          return;
+        }
+        if (state.lastAnalyticsData) renderDailyPhaseTracker(state.lastAnalyticsData);
       };
     }
 
