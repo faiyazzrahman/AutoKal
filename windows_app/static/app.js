@@ -1022,7 +1022,7 @@
       }
       $("btn-call-now").classList.add("hidden");
       $("btn-end-call").classList.remove("hidden");
-      $("btn-end-call").textContent = state.endingRequestedAt ? "✖ Force Reset Call" : "✖ End Call (Esc)";
+      $("btn-end-call").textContent = state.endingRequestedAt ? "✖ Force Reset Call" : "✖ End Call (Tab)";
       startCallTimer(callLog.answered_at || callLog.started_at);
     } else {
       state.endingRequestedAt = 0;
@@ -1032,7 +1032,7 @@
       $("hud-timer").textContent = callLog?.duration_seconds ? formatDuration(callLog.duration_seconds) : "00:00";
       $("btn-call-now").classList.remove("hidden");
       $("btn-end-call").classList.add("hidden");
-      $("btn-end-call").textContent = "✖ End Call (Esc)";
+      $("btn-end-call").textContent = "✖ End Call (Tab)";
       state.muted = false;
       state.speaker = false;
       $("btn-mute").classList.remove("active");
@@ -1046,8 +1046,8 @@
       if (prevState && ["initiating", "dialing", "ringing", "active"].includes(prevState)) {
         toast(
           state.autoDial
-            ? "Call ended. Select disposition & click Save, Next & Call (Ctrl+↵)."
-            : "Call ended. Select disposition & save.",
+            ? "Call ended. Select disposition & press Space to Save, Next & Call."
+            : "Call ended. Select disposition & press Space to Save & Next.",
           "info"
         );
         if (state.selectedLeadId) loadLeadCallHistory(state.selectedLeadId);
@@ -1199,11 +1199,11 @@
     btn.classList.toggle("active", state.autoDial);
     btn.textContent = state.autoDial ? "⚡ Auto-Call: ON" : "▶ Auto-Call: OFF";
     $("btn-save-next").textContent = state.autoDial
-      ? "Save, Next & Call (Ctrl+↵)"
-      : "Save & Next (Ctrl+↵)";
+      ? "Save, Next & Call (Space)"
+      : "Save & Next (Space)";
     cancelAutoDialCountdown();
     if (state.autoDial) {
-      toast("Auto-Call ON — clicking Save & Next (Ctrl+↵) will automatically call the next valid lead.", "success");
+      toast("Auto-Call ON — pressing Space (Save & Next) will automatically call the next valid lead.", "success");
     } else {
       toast("Auto-Call OFF", "info");
     }
@@ -4332,19 +4332,15 @@
       if (e.key === "F2") {
         e.preventDefault();
         dialSelectedLead();
+      } else if (e.key === "Tab" && !modalOpen && state.activeCall && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        e.preventDefault();
+        sendCallControl("END_CALL");
       } else if ((e.code === "Space" || e.key === " ") && !inInput && !modalOpen && dialerActive && !e.ctrlKey && !e.altKey && !e.metaKey) {
         e.preventDefault();
         if (activeEl?.tagName === "BUTTON") activeEl.blur();
-        if (!state.activeCall) {
-          dialSelectedLead();
-        }
+        saveSelectedLead(true);
       } else if (e.key === "Escape") {
-        if (state.activeCall) {
-          e.preventDefault();
-          sendCallControl("END_CALL");
-        } else {
-          closeModals();
-        }
+        closeModals();
       } else if (e.ctrlKey && e.key === "Enter") {
         e.preventDefault();
         saveSelectedLead(true);

@@ -47,8 +47,8 @@ Double-click **`run_autokal.bat`** or run:
 | Shortcut | Action |
 |---|---|
 | `F2` | Call selected lead on paired Android SIM |
-| `Esc` | End active call (or close modal) |
-| `Ctrl + Enter` | Save lead edits & advance to next lead |
+| `Tab` | End active call |
+| `Space` | Save lead edits & advance to next lead (`Ctrl + Enter` while typing notes) |
 | `↑` / `↓` | Move between leads in the table |
 
 ---
