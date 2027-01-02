@@ -1812,9 +1812,33 @@ async def assignments_overview(
 ) -> dict[str, Any]:
     if not auth.is_admin:
         raise HTTPException(status_code=403, detail="Admin access required")
+    ck = f"assign_overview:{auth.user_id}:{phase_id}"
+    cached = data_cache.get(ck)
+    if cached is not None:
+        return cached
     try:
+        phases_coro = sb.select(
+            auth.token,
+            "call_phases",
+            {"select": "id,name,phase_number,status,color", "status": "neq.archived", "order": "phase_number.asc,created_at.desc"},
+        )
+        campaigns_coro = sb.select(
+            auth.token,
+            "campaigns",
+            {"select": "id,name,source_file,created_at", "order": "created_at.desc"},
+        )
+        profiles_coro = sb.select(
+            auth.token,
+            "profiles",
+            {"select": "id,full_name,email,role,is_active", "order": "created_at.asc"},
+        )
+        devices_coro = sb.select(
+            auth.token,
+            "devices",
+            {"select": "id,user_id,device_name,status,last_seen_at", "order": "last_seen_at.desc"},
+        )
         if phase_id is not None:
-            raw_pl = await sb.select_all(
+            raw_pl_coro = sb.select_all(
                 auth.token,
                 "phase_leads",
                 {
@@ -1822,7 +1846,10 @@ async def assignments_overview(
                     "select": "id,lead_id,assigned_to,call_status,attempts,lead:leads!inner(campaign_id,coaching_center,school,grade,number_status)",
                 },
             )
-            prior_dnc_ids = await _get_prior_dnc_lead_ids(auth.token, phase_id)
+            prior_dnc_coro = _get_prior_dnc_lead_ids(auth.token, phase_id)
+            raw_pl, prior_dnc_ids, (phases_raw, _), (campaigns, _), (profiles, _), (devices_raw, _) = await asyncio.gather(
+                raw_pl_coro, prior_dnc_coro, phases_coro, campaigns_coro, profiles_coro, devices_coro
+            )
             leads = [
                 {
                     "id": r["id"],
@@ -1840,33 +1867,16 @@ async def assignments_overview(
                 for r in raw_pl
             ]
         else:
-            leads = await sb.select_all(
+            leads_coro = sb.select_all(
                 auth.token,
                 "leads",
                 {
                     "select": "id,campaign_id,coaching_center,school,grade,number_status,call_status,attempts,assigned_to",
                 },
             )
-        phases_raw, _ = await sb.select(
-            auth.token,
-            "call_phases",
-            {"select": "id,name,phase_number,status,color", "status": "neq.archived", "order": "phase_number.asc,created_at.desc"},
-        )
-        campaigns, _ = await sb.select(
-            auth.token,
-            "campaigns",
-            {"select": "id,name,source_file,created_at", "order": "created_at.desc"},
-        )
-        profiles, _ = await sb.select(
-            auth.token,
-            "profiles",
-            {"select": "id,full_name,email,role,is_active", "order": "created_at.asc"},
-        )
-        devices_raw, _ = await sb.select(
-            auth.token,
-            "devices",
-            {"select": "id,user_id,device_name,status,last_seen_at", "order": "last_seen_at.desc"},
-        )
+            leads, (phases_raw, _), (campaigns, _), (profiles, _), (devices_raw, _) = await asyncio.gather(
+                leads_coro, phases_coro, campaigns_coro, profiles_coro, devices_coro
+            )
         device_by_user: dict[str, dict[str, Any]] = {}
         for d in devices_raw:
             enriched = _compute_device_online(d)
@@ -1962,7 +1972,7 @@ async def assignments_overview(
             if camp_counts.get(c["id"], {}).get("total", 0) > 0
         ]
 
-        return {
+        res = {
             "phase_id": phase_id,
             "phases": phases_raw,
             "summary": {
@@ -1981,6 +1991,8 @@ async def assignments_overview(
             },
             "callers": list(caller_stats.values()),
         }
+        data_cache.set(ck, res, ttl_seconds=20.0)
+        return res
     except SupabaseAPIError as exc:
         raise _handle_sb_error(exc)
 
@@ -3090,6 +3102,28 @@ async def analytics_summary(
     if cached is not None:
         return cached
     try:
+        log_params: dict[str, str] = {
+            "select": "id,user_id,lead_id,phone_number,state,started_at,duration_seconds,disposition,phase_id,phase_lead_id",
+            "order": "started_at.desc,id.desc",
+        }
+        if not auth.is_admin:
+            log_params["user_id"] = f"eq.{auth.user_id}"
+
+        all_pl_params: dict[str, str] = {
+            "select": "phase_id,lead_id,assigned_to,call_status,attempts,last_called_at,lead:leads(number)",
+        }
+        if not auth.is_admin:
+            all_pl_params["assigned_to"] = f"eq.{auth.user_id}"
+
+        logs_coro = sb.select_all(auth.token, "call_logs", log_params)
+        phases_coro = sb.select(
+            auth.token,
+            "call_phases",
+            {"select": "id,name,phase_number,status,color", "status": "neq.archived", "order": "phase_number.asc,created_at.desc"},
+        )
+        all_pl_coro = sb.select_all(auth.token, "phase_leads", all_pl_params)
+        profiles_coro = sb.select(auth.token, "profiles", {"select": "id,full_name,email,role"})
+
         if phase_id is not None:
             an_pl_params: dict[str, str] = {
                 "phase_id": f"eq.{phase_id}",
@@ -3097,7 +3131,13 @@ async def analytics_summary(
             }
             if not auth.is_admin:
                 an_pl_params["assigned_to"] = f"eq.{auth.user_id}"
-            raw_pl = await sb.select_all(auth.token, "phase_leads", an_pl_params)
+            raw_pl, all_logs, (phases_list, _), all_pl, (profiles, _) = await asyncio.gather(
+                sb.select_all(auth.token, "phase_leads", an_pl_params),
+                logs_coro,
+                phases_coro,
+                all_pl_coro,
+                profiles_coro,
+            )
             leads = [
                 {
                     "id": r["lead_id"],
@@ -3117,21 +3157,20 @@ async def analytics_summary(
                 for r in raw_pl
             ]
         else:
-            leads = await sb.select_all(
-                auth.token,
-                "leads",
-                {
-                    "select": "id,coaching_center,school,grade,group_name,number,number_status,duplicate_number,call_status,attempts,assigned_to,next_followup_at,last_called_at",
-                },
+            leads, all_logs, (phases_list, _), all_pl, (profiles, _) = await asyncio.gather(
+                sb.select_all(
+                    auth.token,
+                    "leads",
+                    {
+                        "select": "id,coaching_center,school,grade,group_name,number,number_status,duplicate_number,call_status,attempts,assigned_to,next_followup_at,last_called_at",
+                    },
+                ),
+                logs_coro,
+                phases_coro,
+                all_pl_coro,
+                profiles_coro,
             )
 
-        log_params: dict[str, str] = {
-            "select": "id,user_id,lead_id,phone_number,state,started_at,duration_seconds,disposition,phase_id,phase_lead_id",
-            "order": "started_at.desc,id.desc",
-        }
-        if not auth.is_admin:
-            log_params["user_id"] = f"eq.{auth.user_id}"
-        all_logs = await sb.select_all(auth.token, "call_logs", log_params)
         logs = (
             [l for l in all_logs if l.get("phase_id") is not None and int(l["phase_id"]) == int(phase_id)]
             if phase_id is not None
@@ -3139,17 +3178,6 @@ async def analytics_summary(
         )
 
         # Phase-level comparison across all non-archived phases
-        phases_list, _ = await sb.select(
-            auth.token,
-            "call_phases",
-            {"select": "id,name,phase_number,status,color", "status": "neq.archived", "order": "phase_number.asc,created_at.desc"},
-        )
-        all_pl_params: dict[str, str] = {
-            "select": "phase_id,lead_id,assigned_to,call_status,attempts,last_called_at,lead:leads(number)",
-        }
-        if not auth.is_admin:
-            all_pl_params["assigned_to"] = f"eq.{auth.user_id}"
-        all_pl = await sb.select_all(auth.token, "phase_leads", all_pl_params)
         pl_by_phase: dict[int, dict[str, int]] = {}
         for pl in all_pl:
             pid = pl.get("phase_id")
@@ -3179,9 +3207,6 @@ async def analytics_summary(
             for p in phases_list
         ]
 
-        profiles, _ = await sb.select(
-            auth.token, "profiles", {"select": "id,full_name,email,role"}
-        )
         profile_map = {p["id"]: p for p in profiles}
 
         now = datetime.now(timezone.utc)

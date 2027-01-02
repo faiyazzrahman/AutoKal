@@ -4,11 +4,14 @@
 
   const PAGE_SIZE = 100;
   const BOOT_CACHE_KEY = "autokal_boot_cache_v1";
+  const VIEW_CACHE_PREFIX = "autokal_view_v1_";
   const memCache = {
     leads: new Map(),      // qs -> { ts, leads, total }
     journey: new Map(),    // leadId -> { ts, data }
     history: new Map(),    // leadId -> { ts, logs }
     analytics: new Map(),  // phaseKey -> { ts, data }
+    views: new Map(),      // viewKey -> { ts, data }
+    lastWriteTs: 0,
   };
 
   function clearClientCaches(includePersistent = false) {
@@ -16,8 +19,53 @@
     memCache.journey.clear();
     memCache.history.clear();
     memCache.analytics.clear();
+    memCache.views.clear();
+    memCache.lastWriteTs = Date.now();
     if (includePersistent) {
-      try { localStorage.removeItem(BOOT_CACHE_KEY); } catch (_) {}
+      try {
+        localStorage.removeItem(BOOT_CACHE_KEY);
+        const toRemove = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith(VIEW_CACHE_PREFIX)) toRemove.push(k);
+        }
+        toRemove.forEach((k) => localStorage.removeItem(k));
+      } catch (_) {}
+    }
+  }
+
+  function saveViewCache(key, data) {
+    const now = Date.now();
+    memCache.views.set(key, { ts: now, data });
+    try {
+      const uid = state.profile?.id || parseJwtSub(state.token);
+      if (!uid) return;
+      localStorage.setItem(
+        VIEW_CACHE_PREFIX + key,
+        JSON.stringify({ uid, ts: now, data })
+      );
+    } catch (_) {}
+  }
+
+  function isCacheFresh(entry, ttlMs) {
+    return Boolean(entry && entry.ts > memCache.lastWriteTs && Date.now() - entry.ts < ttlMs);
+  }
+
+  function loadViewCache(key, maxAgeMs = 12 * 60 * 60 * 1000) {
+    const mem = memCache.views.get(key);
+    if (mem && Date.now() - mem.ts <= maxAgeMs) return mem;
+    try {
+      const raw = localStorage.getItem(VIEW_CACHE_PREFIX + key);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      const curUid = state.profile?.id || parseJwtSub(state.token);
+      if (!parsed || !parsed.uid || (curUid && parsed.uid !== curUid)) return null;
+      if (Date.now() - (parsed.ts || 0) > maxAgeMs) return null;
+      const entry = { ts: parsed.ts || 0, data: parsed.data };
+      memCache.views.set(key, entry);
+      return entry;
+    } catch (_) {
+      return null;
     }
   }
 
@@ -750,7 +798,8 @@
       applyBootstrapPayload(cachedBoot, true);
       hydratedFromCache = true;
       if (route.view !== "dialer") {
-        switchView(route.view, { pushUrl: false, skipLoad: true });
+        // Instantly paint the target tab from its cached snapshot before network returns!
+        switchView(route.view, { pushUrl: false, cachedOnly: true });
       } else {
         document.title = VIEW_TITLES.dialer;
       }
@@ -775,6 +824,8 @@
       }
       scheduleProactiveRefresh();
       connectWebSocket();
+      // Silently pre-warm all other tabs in the background so every click & new tab is instant
+      setTimeout(() => prefetchSecondaryViews(), 450);
     } catch (err) {
       if (!state.token && !state.refreshToken) {
         showAuth();
@@ -2989,158 +3040,176 @@
     }
   }
 
-  async function loadAssignHub() {
+  function renderAssignHubData(data) {
+    if (!data) return;
+    state.assignOverview = data;
+    const s = data.summary || {};
+    const callers = data.callers || [];
+    const onlinePhones = callers.filter((c) => c.device_online).length;
+
+    if ($("assign-phase-select")) {
+      $("assign-phase-select").value = state.assignPhaseId ? String(state.assignPhaseId) : "";
+    }
+
+    if ($("nav-count-unassigned")) $("nav-count-unassigned").textContent = String(s.unassigned_total || 0);
+    if ($("scope-cnt-unassigned")) $("scope-cnt-unassigned").textContent = String(s.unassigned_total || 0);
+
+    $("assign-kpi-grid").innerHTML = [
+      { label: "Unassigned Ready", val: s.unassigned_to_call || 0, sub: `${s.unassigned_total || 0} total unassigned` },
+      { label: "Assigned Leads", val: s.assigned_total || 0, sub: `of ${s.total_leads || 0} total leads` },
+      { label: "Team To-Call Queue", val: s.total_to_call || 0, sub: "valid pending / retry numbers" },
+      { label: "Team Callers", val: callers.length, sub: `${onlinePhones} phone${onlinePhones === 1 ? "" : "s"} online now` },
+    ]
+      .map(
+        (k) => `
+          <div class="kpi-card">
+            <div class="kpi-label">${k.label}</div>
+            <div class="kpi-val">${k.val}</div>
+            <div class="kpi-sub">${k.sub}</div>
+          </div>
+        `
+      )
+      .join("");
+
+    // Populate filters while preserving selection
+    const campSel = $("assign-filter-campaign");
+    const curCamp = campSel.value;
+    campSel.innerHTML =
+      '<option value="">All Sheets / Campaigns</option>' +
+      (data.campaigns || [])
+        .map(
+          (c) =>
+            `<option value="${c.id}">${escapeHtml(c.name)} (${c.unassigned_to_call} unassigned / ${c.total} total)</option>`
+        )
+        .join("");
+    campSel.value = curCamp;
+
+    fillSelect($("assign-filter-school"), data.filters?.schools || [], "All Schools");
+    fillSelect($("assign-filter-grade"), data.filters?.grades || [], "All Grades");
+    fillSelect($("assign-filter-coaching"), data.filters?.coaching_centers || [], "All Coaching Centers");
+
+    const fromSel = $("assign-from-caller");
+    const curFrom = fromSel.value;
+    fromSel.innerHTML = callers
+      .map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.full_name)} (${c.to_call} to call)</option>`)
+      .join("");
+    if (curFrom) fromSel.value = curFrom;
+
+    const singleSel = $("assign-hub-single-caller");
+    const curSingle = singleSel.value;
+    singleSel.innerHTML =
+      callers
+        .map(
+          (c) =>
+            `<option value="${escapeHtml(c.id)}">${escapeHtml(c.full_name)} (${c.role}) — ${c.to_call} to call</option>`
+        )
+        .join("") + '<option value="__UNASSIGN__">↩ Return to Unassigned Pool</option>';
+    if (curSingle) singleSel.value = curSingle;
+
+    // Render Even Split caller checkboxes (pre-select active callers, or all if none have role=caller)
+    const hasCallerRole = callers.some((c) => c.role === "caller" && c.is_active);
+    $("assign-even-callers").innerHTML = callers
+      .map((c) => {
+        const checked = hasCallerRole ? (c.role === "caller" && c.is_active) : c.is_active;
+        return `
+          <label class="caller-pick-row ${checked ? "selected" : ""}">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0">
+              <span class="dot ${c.device_online ? "online" : "offline"}"></span>
+              <div>
+                <strong>${escapeHtml(c.full_name)}</strong>
+                <span class="role-chip" style="margin-left:4px">${escapeHtml(c.role)}</span>
+                <div class="muted small">${c.to_call} pending • ${c.assigned_total} total</div>
+              </div>
+            </div>
+            <input type="checkbox" class="hub-even-check" value="${escapeHtml(c.id)}" ${checked ? "checked" : ""} style="width:auto" />
+          </label>
+        `;
+      })
+      .join("");
+
+    // Render Custom Quotas list
+    $("assign-quota-list").innerHTML = callers
+      .map(
+        (c) => `
+          <div class="caller-pick-row" style="cursor:default">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0">
+              <span class="dot ${c.device_online ? "online" : "offline"}"></span>
+              <div>
+                <strong>${escapeHtml(c.full_name)}</strong>
+                <div class="muted small">Now: ${c.to_call} pending</div>
+              </div>
+            </div>
+            <div class="quota-controls">
+              <button type="button" class="btn btn-ghost btn-xs" data-qadd="${escapeHtml(c.id)}" data-amt="10">+10</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-qadd="${escapeHtml(c.id)}" data-amt="25">+25</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-qadd="${escapeHtml(c.id)}" data-amt="50">+50</button>
+              <input type="number" min="0" class="quota-input hub-quota-input" data-qid="${escapeHtml(c.id)}" value="0" />
+            </div>
+          </div>
+        `
+      )
+      .join("");
+
+    // Render Live Caller Workload Cards
+    $("assign-workload-list").innerHTML = callers.length
+      ? callers
+          .map((c) => {
+            const pct = c.assigned_total ? Math.round((c.completed / c.assigned_total) * 100) : 0;
+            return `
+              <div class="workload-card">
+                <div class="workload-top">
+                  <div style="display:flex;align-items:center;gap:8px;min-width:0">
+                    <span class="dot ${c.device_online ? "online" : "offline"}"></span>
+                    <div>
+                      <strong>${escapeHtml(c.full_name)}</strong>
+                      <span class="role-chip" style="margin-left:4px">${escapeHtml(c.role)}</span>
+                      <div class="muted small">${c.device_online ? `📱 ${escapeHtml(c.device_name || "Phone")} Online` : "Phone offline"} • ${escapeHtml(c.email)}</div>
+                    </div>
+                  </div>
+                  <span class="small muted">${pct}% done</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+                <div class="workload-stats">
+                  <div class="w-stat"><div class="w-stat-val accent">${c.to_call}</div><div class="w-stat-lbl">To Call</div></div>
+                  <div class="w-stat"><div class="w-stat-val">${c.assigned_total}</div><div class="w-stat-lbl">Assigned</div></div>
+                  <div class="w-stat"><div class="w-stat-val">${c.called}</div><div class="w-stat-lbl">Called</div></div>
+                  <div class="w-stat"><div class="w-stat-val green">${c.interested}</div><div class="w-stat-lbl">Interested</div></div>
+                </div>
+                <div class="workload-actions">
+                  <button class="btn btn-outline btn-xs" data-wl-view="${escapeHtml(c.id)}" type="button">👁 View Queue</button>
+                  <button class="btn btn-outline btn-xs" data-wl-transfer="${escapeHtml(c.id)}" ${c.assigned_total ? "" : "disabled"} type="button">⇄ Transfer Pending</button>
+                  <button class="btn btn-ghost btn-xs" data-wl-unassign="${escapeHtml(c.id)}" ${c.to_call ? "" : "disabled"} type="button">↩ Unassign Pending</button>
+                </div>
+              </div>
+            `;
+          })
+          .join("")
+      : '<div class="muted small">No team members yet. Click + Add Caller to invite your calling team.</div>';
+  }
+
+  async function loadAssignHub(forceFresh = false, cachedOnly = false) {
     if (!isAdminUser()) return;
+    const cacheKey = `assign:${state.assignPhaseId || "all"}`;
+    const cached = !forceFresh ? loadViewCache(cacheKey) : null;
+    if (cached && cached.data) {
+      renderAssignHubData(cached.data);
+      if (cachedOnly) return;
+      if (isCacheFresh(cached, 12000)) {
+        refreshAssignPreview();
+        return;
+      }
+    } else if (cachedOnly) {
+      return;
+    }
+
     try {
       const qs = state.assignPhaseId ? `?phase_id=${state.assignPhaseId}` : "";
       const data = await api(`/api/assignments/overview${qs}`);
-      state.assignOverview = data;
-      const s = data.summary || {};
-      const callers = data.callers || [];
-      const onlinePhones = callers.filter((c) => c.device_online).length;
-
-      if ($("assign-phase-select")) {
-        $("assign-phase-select").value = state.assignPhaseId ? String(state.assignPhaseId) : "";
-      }
-
-      if ($("nav-count-unassigned")) $("nav-count-unassigned").textContent = String(s.unassigned_total || 0);
-      if ($("scope-cnt-unassigned")) $("scope-cnt-unassigned").textContent = String(s.unassigned_total || 0);
-
-      $("assign-kpi-grid").innerHTML = [
-        { label: "Unassigned Ready", val: s.unassigned_to_call || 0, sub: `${s.unassigned_total || 0} total unassigned` },
-        { label: "Assigned Leads", val: s.assigned_total || 0, sub: `of ${s.total_leads || 0} total leads` },
-        { label: "Team To-Call Queue", val: s.total_to_call || 0, sub: "valid pending / retry numbers" },
-        { label: "Team Callers", val: callers.length, sub: `${onlinePhones} phone${onlinePhones === 1 ? "" : "s"} online now` },
-      ]
-        .map(
-          (k) => `
-            <div class="kpi-card">
-              <div class="kpi-label">${k.label}</div>
-              <div class="kpi-val">${k.val}</div>
-              <div class="kpi-sub">${k.sub}</div>
-            </div>
-          `
-        )
-        .join("");
-
-      // Populate filters while preserving selection
-      const campSel = $("assign-filter-campaign");
-      const curCamp = campSel.value;
-      campSel.innerHTML =
-        '<option value="">All Sheets / Campaigns</option>' +
-        (data.campaigns || [])
-          .map(
-            (c) =>
-              `<option value="${c.id}">${escapeHtml(c.name)} (${c.unassigned_to_call} unassigned / ${c.total} total)</option>`
-          )
-          .join("");
-      campSel.value = curCamp;
-
-      fillSelect($("assign-filter-school"), data.filters?.schools || [], "All Schools");
-      fillSelect($("assign-filter-grade"), data.filters?.grades || [], "All Grades");
-      fillSelect($("assign-filter-coaching"), data.filters?.coaching_centers || [], "All Coaching Centers");
-
-      const fromSel = $("assign-from-caller");
-      const curFrom = fromSel.value;
-      fromSel.innerHTML = callers
-        .map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.full_name)} (${c.to_call} to call)</option>`)
-        .join("");
-      if (curFrom) fromSel.value = curFrom;
-
-      const singleSel = $("assign-hub-single-caller");
-      const curSingle = singleSel.value;
-      singleSel.innerHTML =
-        callers
-          .map(
-            (c) =>
-              `<option value="${escapeHtml(c.id)}">${escapeHtml(c.full_name)} (${c.role}) — ${c.to_call} to call</option>`
-          )
-          .join("") + '<option value="__UNASSIGN__">↩ Return to Unassigned Pool</option>';
-      if (curSingle) singleSel.value = curSingle;
-
-      // Render Even Split caller checkboxes (pre-select active callers, or all if none have role=caller)
-      const hasCallerRole = callers.some((c) => c.role === "caller" && c.is_active);
-      $("assign-even-callers").innerHTML = callers
-        .map((c) => {
-          const checked = hasCallerRole ? (c.role === "caller" && c.is_active) : c.is_active;
-          return `
-            <label class="caller-pick-row ${checked ? "selected" : ""}">
-              <div style="display:flex;align-items:center;gap:8px;min-width:0">
-                <span class="dot ${c.device_online ? "online" : "offline"}"></span>
-                <div>
-                  <strong>${escapeHtml(c.full_name)}</strong>
-                  <span class="role-chip" style="margin-left:4px">${escapeHtml(c.role)}</span>
-                  <div class="muted small">${c.to_call} pending • ${c.assigned_total} total</div>
-                </div>
-              </div>
-              <input type="checkbox" class="hub-even-check" value="${escapeHtml(c.id)}" ${checked ? "checked" : ""} style="width:auto" />
-            </label>
-          `;
-        })
-        .join("");
-
-      // Render Custom Quotas list
-      $("assign-quota-list").innerHTML = callers
-        .map(
-          (c) => `
-            <div class="caller-pick-row" style="cursor:default">
-              <div style="display:flex;align-items:center;gap:8px;min-width:0">
-                <span class="dot ${c.device_online ? "online" : "offline"}"></span>
-                <div>
-                  <strong>${escapeHtml(c.full_name)}</strong>
-                  <div class="muted small">Now: ${c.to_call} pending</div>
-                </div>
-              </div>
-              <div class="quota-controls">
-                <button type="button" class="btn btn-ghost btn-xs" data-qadd="${escapeHtml(c.id)}" data-amt="10">+10</button>
-                <button type="button" class="btn btn-ghost btn-xs" data-qadd="${escapeHtml(c.id)}" data-amt="25">+25</button>
-                <button type="button" class="btn btn-ghost btn-xs" data-qadd="${escapeHtml(c.id)}" data-amt="50">+50</button>
-                <input type="number" min="0" class="quota-input hub-quota-input" data-qid="${escapeHtml(c.id)}" value="0" />
-              </div>
-            </div>
-          `
-        )
-        .join("");
-
-      // Render Live Caller Workload Cards
-      $("assign-workload-list").innerHTML = callers.length
-        ? callers
-            .map((c) => {
-              const pct = c.assigned_total ? Math.round((c.completed / c.assigned_total) * 100) : 0;
-              return `
-                <div class="workload-card">
-                  <div class="workload-top">
-                    <div style="display:flex;align-items:center;gap:8px;min-width:0">
-                      <span class="dot ${c.device_online ? "online" : "offline"}"></span>
-                      <div>
-                        <strong>${escapeHtml(c.full_name)}</strong>
-                        <span class="role-chip" style="margin-left:4px">${escapeHtml(c.role)}</span>
-                        <div class="muted small">${c.device_online ? `📱 ${escapeHtml(c.device_name || "Phone")} Online` : "Phone offline"} • ${escapeHtml(c.email)}</div>
-                      </div>
-                    </div>
-                    <span class="small muted">${pct}% done</span>
-                  </div>
-                  <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
-                  <div class="workload-stats">
-                    <div class="w-stat"><div class="w-stat-val accent">${c.to_call}</div><div class="w-stat-lbl">To Call</div></div>
-                    <div class="w-stat"><div class="w-stat-val">${c.assigned_total}</div><div class="w-stat-lbl">Assigned</div></div>
-                    <div class="w-stat"><div class="w-stat-val">${c.called}</div><div class="w-stat-lbl">Called</div></div>
-                    <div class="w-stat"><div class="w-stat-val green">${c.interested}</div><div class="w-stat-lbl">Interested</div></div>
-                  </div>
-                  <div class="workload-actions">
-                    <button class="btn btn-outline btn-xs" data-wl-view="${escapeHtml(c.id)}" type="button">👁 View Queue</button>
-                    <button class="btn btn-outline btn-xs" data-wl-transfer="${escapeHtml(c.id)}" ${c.assigned_total ? "" : "disabled"} type="button">⇄ Transfer Pending</button>
-                    <button class="btn btn-ghost btn-xs" data-wl-unassign="${escapeHtml(c.id)}" ${c.to_call ? "" : "disabled"} type="button">↩ Unassign Pending</button>
-                  </div>
-                </div>
-              `;
-            })
-            .join("")
-        : '<div class="muted small">No team members yet. Click + Add Caller to invite your calling team.</div>';
-
-      await refreshAssignPreview();
+      saveViewCache(cacheKey, data);
+      renderAssignHubData(data);
+      refreshAssignPreview();
     } catch (err) {
-      toast(err.message, "error");
+      if (!cached) toast(err.message, "error");
     }
   }
 
@@ -3240,11 +3309,55 @@
     }
   }
 
-  // ── Secondary Views: Follow-Ups, Analytics, Team & Devices ──────────────────
+  // ── Secondary Views: Follow-Ups, Analytics, Team & Devices (Instant SWR) ────
 
-  async function loadFollowupsView() {
+  function renderFollowupsData(leads) {
     const grid = $("followups-grid");
-    grid.innerHTML = '<div class="muted">Loading follow-ups…</div>';
+    if (!grid) return;
+    const list = leads || [];
+    $("nav-count-followups").textContent = String(list.length);
+    if (!list.length) {
+      grid.innerHTML = '<div class="muted">No follow-ups scheduled yet. Set a follow-up reminder in the lead inspector.</div>';
+      return;
+    }
+    const now = Date.now();
+    grid.innerHTML = list
+      .map((l) => {
+        const due = new Date(l.next_followup_at);
+        const overdue = due.getTime() <= now;
+        return `
+          <div class="followup-card ${overdue ? "overdue" : ""}">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <strong>${escapeHtml(l.name || "(No Name)")}</strong>
+              <span class="badge ${overdue ? "badge-invalid" : "badge-manual"}">${overdue ? "OVERDUE" : "UPCOMING"}</span>
+            </div>
+            <div class="phone-cell">${escapeHtml(l.number || l.number_raw)}</div>
+            <div class="muted small">${escapeHtml([l.school, l.grade, l.contact_type].filter(Boolean).join(" • "))}</div>
+            <div class="small">Due: <strong>${escapeHtml(due.toLocaleString())}</strong></div>
+            <div class="muted small">${escapeHtml(l.comment || "No comment")}</div>
+            <div style="display:flex;gap:8px;margin-top:4px">
+              <button class="btn btn-primary btn-xs" data-fu-call="${l.id}" type="button">📞 Call Now</button>
+              <button class="btn btn-outline btn-xs" data-fu-open="${l.id}" type="button">Open Lead</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  async function loadFollowupsView(forceFresh = false, cachedOnly = false) {
+    const grid = $("followups-grid");
+    const cacheKey = `followups:${state.activePhaseId || "all"}`;
+    const cached = !forceFresh ? loadViewCache(cacheKey) : null;
+    if (cached && Array.isArray(cached.data)) {
+      renderFollowupsData(cached.data);
+      if (cachedOnly || isCacheFresh(cached, 12000)) return;
+    } else if (cachedOnly) {
+      return;
+    } else if (grid) {
+      grid.innerHTML = '<div class="muted">Loading follow-ups…</div>';
+    }
+
     try {
       const qs = new URLSearchParams({
         followups_only: "true",
@@ -3255,36 +3368,10 @@
       if (state.activePhaseId) qs.set("phase_id", String(state.activePhaseId));
       const res = await api(`/api/leads?${qs.toString()}`);
       const leads = res.leads || [];
-      $("nav-count-followups").textContent = String(leads.length);
-      if (!leads.length) {
-        grid.innerHTML = '<div class="muted">No follow-ups scheduled yet. Set a follow-up reminder in the lead inspector.</div>';
-        return;
-      }
-      const now = Date.now();
-      grid.innerHTML = leads
-        .map((l) => {
-          const due = new Date(l.next_followup_at);
-          const overdue = due.getTime() <= now;
-          return `
-            <div class="followup-card ${overdue ? "overdue" : ""}">
-              <div style="display:flex;justify-content:space-between;align-items:center">
-                <strong>${escapeHtml(l.name || "(No Name)")}</strong>
-                <span class="badge ${overdue ? "badge-invalid" : "badge-manual"}">${overdue ? "OVERDUE" : "UPCOMING"}</span>
-              </div>
-              <div class="phone-cell">${escapeHtml(l.number || l.number_raw)}</div>
-              <div class="muted small">${escapeHtml([l.school, l.grade, l.contact_type].filter(Boolean).join(" • "))}</div>
-              <div class="small">Due: <strong>${escapeHtml(due.toLocaleString())}</strong></div>
-              <div class="muted small">${escapeHtml(l.comment || "No comment")}</div>
-              <div style="display:flex;gap:8px;margin-top:4px">
-                <button class="btn btn-primary btn-xs" data-fu-call="${l.id}" type="button">📞 Call Now</button>
-                <button class="btn btn-outline btn-xs" data-fu-open="${l.id}" type="button">Open Lead</button>
-              </div>
-            </div>
-          `;
-        })
-        .join("");
+      saveViewCache(cacheKey, leads);
+      renderFollowupsData(leads);
     } catch (err) {
-      grid.innerHTML = `<div class="alert-error">${escapeHtml(err.message)}</div>`;
+      if (!cached && grid) grid.innerHTML = `<div class="alert-error">${escapeHtml(err.message)}</div>`;
     }
   }
 
@@ -3472,132 +3559,146 @@
     `;
   }
 
-  async function loadAnalyticsView() {
+  function renderAnalyticsData(data) {
+    if (!data || !data.kpis) return;
+    state.lastAnalyticsData = data;
+    const k = data.kpis;
+    const conv = k.total_leads ? ((k.interested / k.total_leads) * 100).toFixed(1) : "0.0";
+    $("nav-count-followups").textContent = String(k.due_followups || 0);
+
+    const personsToday = k.persons_called_today ?? k.calls_today;
+    const uniqueTotal = k.total_unique_persons_called ?? 0;
+    $("kpi-grid").innerHTML = [
+      { label: "Total Leads", val: k.total_leads, sub: `${k.valid_numbers} valid • ${k.manual_needed} manual` },
+      { label: "Pending Calls", val: k.pending, sub: `${k.duplicates} duplicate numbers` },
+      { label: "Persons Called Today", val: personsToday, sub: `${uniqueTotal} unique total • ${k.calls_today} attempts today` },
+      { label: "Interested / Admitted", val: k.interested, sub: `${conv}% conversion (${k.admitted} admitted)` },
+      { label: "Due Follow-Ups", val: k.due_followups, sub: `Talk time: ${formatDuration(k.total_talk_seconds)}` },
+    ]
+      .map(
+        (item) => `
+          <div class="kpi-card">
+            <div class="kpi-label">${item.label}</div>
+            <div class="kpi-val">${item.val}</div>
+            <div class="kpi-sub">${item.sub}</div>
+          </div>
+        `
+      )
+      .join("");
+
+    renderDailyPhaseTracker(data);
+
+    const phasesData = data.by_phase || [];
+    if ($("chart-phases")) {
+      $("chart-phases").innerHTML = phasesData.length
+        ? phasesData
+            .map((p) => {
+              const pct = p.total ? Math.round((p.completed / p.total) * 100) : 0;
+              return `
+                <div class="bar-row">
+                  <div class="bar-label">
+                    <span><span class="badge badge-phase">P${p.phase_number}</span> <strong>${escapeHtml(p.name)}</strong></span>
+                    <strong>${p.completed}/${p.total} done (${pct}%) • ${p.interested} interested • ${p.admitted} admitted</strong>
+                  </div>
+                  <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${escapeHtml(p.color || "var(--accent)")}"></div></div>
+                </div>
+              `;
+            })
+            .join("")
+        : '<div class="muted">No call phases yet.</div>';
+    }
+
+    const statusEntries = Object.entries(data.by_status || {}).sort((a, b) => b[1] - a[1]);
+    const maxSt = Math.max(1, ...statusEntries.map((x) => x[1]));
+    $("chart-status").innerHTML = statusEntries.length
+      ? statusEntries
+          .map(
+            ([st, cnt]) => `
+              <div class="bar-row">
+                <div class="bar-label"><span>${escapeHtml(st)}</span><strong>${cnt}</strong></div>
+                <div class="bar-track"><div class="bar-fill" style="width:${(cnt / maxSt) * 100}%"></div></div>
+              </div>
+            `
+          )
+          .join("")
+      : '<div class="muted">No data yet.</div>';
+
+    const schools = data.by_school || [];
+    const maxSch = Math.max(1, ...schools.map((x) => x.total));
+    $("chart-school").innerHTML = schools.length
+      ? schools
+          .slice(0, 10)
+          .map(
+            (s) => `
+              <div class="bar-row">
+                <div class="bar-label">
+                  <span>${escapeHtml(s.school)}</span>
+                  <strong>${s.called}/${s.total} called • ${s.interested} interested</strong>
+                </div>
+                <div class="bar-track"><div class="bar-fill" style="width:${(s.total / maxSch) * 100}%"></div></div>
+              </div>
+            `
+          )
+          .join("")
+      : '<div class="muted">No data yet.</div>';
+
+    const lb = data.leaderboard || [];
+    $("leaderboard-wrap").innerHTML = lb.length
+      ? `
+        <table class="leads-table">
+          <thead><tr><th>Caller</th><th>Assigned</th><th>Called</th><th>Attempts</th><th>Interested</th></tr></thead>
+          <tbody>
+            ${lb
+              .map(
+                (r) => `
+                  <tr>
+                    <td><strong>${escapeHtml(r.name)}</strong></td>
+                    <td>${r.assigned}</td>
+                    <td>${r.called}</td>
+                    <td>${r.attempts}</td>
+                    <td><span class="badge badge-valid">${r.interested}</span></td>
+                  </tr>
+                `
+              )
+              .join("")}
+          </tbody>
+        </table>
+      `
+      : '<div class="muted">No team activity yet.</div>';
+  }
+
+  async function loadAnalyticsView(forceFresh = false, cachedOnly = false) {
+    const cacheKey = `analytics:${state.analyticsPhaseId || "all"}`;
+    const cached = !forceFresh ? loadViewCache(cacheKey) : null;
+    if (cached && cached.data) {
+      renderAnalyticsData(cached.data);
+      if (cachedOnly || isCacheFresh(cached, 12000)) return;
+    } else if (cachedOnly) {
+      return;
+    }
+
     try {
       const tzOffset = new Date().getTimezoneOffset();
       const params = new URLSearchParams();
       if (state.analyticsPhaseId) params.set("phase_id", String(state.analyticsPhaseId));
       params.set("tz_offset", String(tzOffset));
       const data = await api(`/api/analytics/summary?${params.toString()}`);
-      state.lastAnalyticsData = data;
-      const k = data.kpis;
-      const conv = k.total_leads ? ((k.interested / k.total_leads) * 100).toFixed(1) : "0.0";
-      $("nav-count-followups").textContent = String(k.due_followups || 0);
-
-      const personsToday = k.persons_called_today ?? k.calls_today;
-      const uniqueTotal = k.total_unique_persons_called ?? 0;
-      $("kpi-grid").innerHTML = [
-        { label: "Total Leads", val: k.total_leads, sub: `${k.valid_numbers} valid • ${k.manual_needed} manual` },
-        { label: "Pending Calls", val: k.pending, sub: `${k.duplicates} duplicate numbers` },
-        { label: "Persons Called Today", val: personsToday, sub: `${uniqueTotal} unique total • ${k.calls_today} attempts today` },
-        { label: "Interested / Admitted", val: k.interested, sub: `${conv}% conversion (${k.admitted} admitted)` },
-        { label: "Due Follow-Ups", val: k.due_followups, sub: `Talk time: ${formatDuration(k.total_talk_seconds)}` },
-      ]
-        .map(
-          (item) => `
-            <div class="kpi-card">
-              <div class="kpi-label">${item.label}</div>
-              <div class="kpi-val">${item.val}</div>
-              <div class="kpi-sub">${item.sub}</div>
-            </div>
-          `
-        )
-        .join("");
-
-      renderDailyPhaseTracker(data);
-
-      const phasesData = data.by_phase || [];
-      if ($("chart-phases")) {
-        $("chart-phases").innerHTML = phasesData.length
-          ? phasesData
-              .map((p) => {
-                const pct = p.total ? Math.round((p.completed / p.total) * 100) : 0;
-                return `
-                  <div class="bar-row">
-                    <div class="bar-label">
-                      <span><span class="badge badge-phase">P${p.phase_number}</span> <strong>${escapeHtml(p.name)}</strong></span>
-                      <strong>${p.completed}/${p.total} done (${pct}%) • ${p.interested} interested • ${p.admitted} admitted</strong>
-                    </div>
-                    <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${escapeHtml(p.color || "var(--accent)")}"></div></div>
-                  </div>
-                `;
-              })
-              .join("")
-          : '<div class="muted">No call phases yet.</div>';
-      }
-
-      const statusEntries = Object.entries(data.by_status || {}).sort((a, b) => b[1] - a[1]);
-      const maxSt = Math.max(1, ...statusEntries.map((x) => x[1]));
-      $("chart-status").innerHTML = statusEntries.length
-        ? statusEntries
-            .map(
-              ([st, cnt]) => `
-                <div class="bar-row">
-                  <div class="bar-label"><span>${escapeHtml(st)}</span><strong>${cnt}</strong></div>
-                  <div class="bar-track"><div class="bar-fill" style="width:${(cnt / maxSt) * 100}%"></div></div>
-                </div>
-              `
-            )
-            .join("")
-        : '<div class="muted">No data yet.</div>';
-
-      const schools = data.by_school || [];
-      const maxSch = Math.max(1, ...schools.map((x) => x.total));
-      $("chart-school").innerHTML = schools.length
-        ? schools
-            .slice(0, 10)
-            .map(
-              (s) => `
-                <div class="bar-row">
-                  <div class="bar-label">
-                    <span>${escapeHtml(s.school)}</span>
-                    <strong>${s.called}/${s.total} called • ${s.interested} interested</strong>
-                  </div>
-                  <div class="bar-track"><div class="bar-fill" style="width:${(s.total / maxSch) * 100}%"></div></div>
-                </div>
-              `
-            )
-            .join("")
-        : '<div class="muted">No data yet.</div>';
-
-      const lb = data.leaderboard || [];
-      $("leaderboard-wrap").innerHTML = lb.length
-        ? `
-          <table class="leads-table">
-            <thead><tr><th>Caller</th><th>Assigned</th><th>Called</th><th>Attempts</th><th>Interested</th></tr></thead>
-            <tbody>
-              ${lb
-                .map(
-                  (r) => `
-                    <tr>
-                      <td><strong>${escapeHtml(r.name)}</strong></td>
-                      <td>${r.assigned}</td>
-                      <td>${r.called}</td>
-                      <td>${r.attempts}</td>
-                      <td><span class="badge badge-valid">${r.interested}</span></td>
-                    </tr>
-                  `
-                )
-                .join("")}
-            </tbody>
-          </table>
-        `
-        : '<div class="muted">No team activity yet.</div>';
+      saveViewCache(cacheKey, data);
+      renderAnalyticsData(data);
     } catch (err) {
-      toast(err.message, "error");
+      if (!cached) toast(err.message, "error");
     }
   }
 
-  async function loadTeamAndDevicesView() {
-    await Promise.all([loadTeam(), loadDevices()]);
-    const devRes = await api(`/api/devices?mine_only=${state.profile?.role === "admin" ? "false" : "true"}`);
-    const devices = devRes.devices || [];
+  function renderTeamAndDevicesData(teamList, devicesList) {
+    const devices = devicesList || [];
+    const team = teamList || [];
+    const isAdmin = state.profile?.role === "admin";
     $("devices-list").innerHTML = devices.length
       ? devices
-          .map(
-            (d) => {
-              const ownerLabel = state.profile?.role === "admin" && d.user_id ? ` • ${getCallerName(d.user_id)}` : "";
-              return `
+          .map((d) => {
+            const ownerLabel = isAdmin && d.user_id ? ` • ${getCallerName(d.user_id)}` : "";
+            return `
               <div class="list-card">
                 <div>
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
@@ -3610,13 +3711,11 @@
                 <button class="btn btn-xs btn-danger-ghost" data-del-device="${escapeHtml(d.id)}" type="button">Unpair</button>
               </div>
             `;
-            }
-          )
+          })
           .join("")
       : '<div class="muted small">No Android devices paired yet. Install AutoKal APK and sign in with your email.</div>';
 
-    const isAdmin = state.profile?.role === "admin";
-    $("team-list").innerHTML = state.team
+    $("team-list").innerHTML = team
       .map(
         (m) => `
           <div class="list-card">
@@ -3637,6 +3736,94 @@
         `
       )
       .join("");
+  }
+
+  async function loadTeamAndDevicesView(forceFresh = false, cachedOnly = false) {
+    const cacheKey = "team_devices";
+    const cached = !forceFresh ? loadViewCache(cacheKey) : null;
+    if (cached && cached.data) {
+      renderTeamAndDevicesData(cached.data.team, cached.data.devices);
+      if (cachedOnly || isCacheFresh(cached, 12000)) return;
+    } else if (state.team.length || state.devices.length) {
+      // Zero-ms fallback from bootstrap state!
+      renderTeamAndDevicesData(state.team, state.devices);
+      if (cachedOnly) return;
+    } else if (cachedOnly) {
+      return;
+    }
+
+    try {
+      const isAdmin = state.profile?.role === "admin";
+      const [_, devRes] = await Promise.all([
+        loadTeam(),
+        api(`/api/devices?mine_only=${isAdmin ? "false" : "true"}`),
+      ]);
+      const devices = devRes.devices || [];
+      saveViewCache(cacheKey, { team: state.team, devices });
+      renderTeamAndDevicesData(state.team, devices);
+    } catch (err) {
+      if (!cached) toast(err.message, "error");
+    }
+  }
+
+  // Silently pre-warm secondary tabs in the background so every click or new tab opens in <20ms
+  const _prefetchInFlight = new Set();
+  async function prefetchTabData(tabName) {
+    if (!state.token || _prefetchInFlight.has(tabName)) return;
+    if (tabName === "assign" && !isAdminUser()) return;
+    const keyMap = {
+      analytics: `analytics:${state.analyticsPhaseId || "all"}`,
+      followups: `followups:${state.activePhaseId || "all"}`,
+      assign: `assign:${state.assignPhaseId || "all"}`,
+      team: "team_devices",
+    };
+    const ck = keyMap[tabName];
+    if (!ck) return;
+    const existing = loadViewCache(ck);
+    if (isCacheFresh(existing, 25000)) return;
+
+    _prefetchInFlight.add(tabName);
+    try {
+      if (tabName === "analytics") {
+        const params = new URLSearchParams({ tz_offset: String(new Date().getTimezoneOffset()) });
+        if (state.analyticsPhaseId) params.set("phase_id", String(state.analyticsPhaseId));
+        const data = await api(`/api/analytics/summary?${params.toString()}`);
+        saveViewCache(ck, data);
+      } else if (tabName === "followups") {
+        const qs = new URLSearchParams({
+          followups_only: "true",
+          sort_by: "next_followup_at",
+          sort_dir: "asc",
+          limit: "1000",
+        });
+        if (state.activePhaseId) qs.set("phase_id", String(state.activePhaseId));
+        const res = await api(`/api/leads?${qs.toString()}`);
+        saveViewCache(ck, res.leads || []);
+      } else if (tabName === "assign") {
+        const qs = state.assignPhaseId ? `?phase_id=${state.assignPhaseId}` : "";
+        const data = await api(`/api/assignments/overview${qs}`);
+        saveViewCache(ck, data);
+      } else if (tabName === "team") {
+        const isAdmin = state.profile?.role === "admin";
+        const devRes = await api(`/api/devices?mine_only=${isAdmin ? "false" : "true"}`);
+        saveViewCache(ck, { team: state.team, devices: devRes.devices || [] });
+      }
+    } catch (_) {
+    } finally {
+      _prefetchInFlight.delete(tabName);
+    }
+  }
+
+  function prefetchSecondaryViews() {
+    if (!state.token) return;
+    const tabs = isAdminUser()
+      ? ["analytics", "followups", "assign", "team"]
+      : ["analytics", "followups", "team"];
+    tabs.forEach((t, idx) => {
+      if (t !== state.currentView) {
+        setTimeout(() => prefetchTabData(t), idx * 250);
+      }
+    });
   }
 
   // ── Navigation, Multi-Page URLs & Modals ────────────────────────────────────
@@ -3707,11 +3894,16 @@
     }
 
     if (opts.skipLoad) return;
-    if (target === "phases") loadPhases().then(renderPhasesView);
-    if (target === "assign") loadAssignHub();
-    if (target === "followups") loadFollowupsView();
-    if (target === "analytics") loadAnalyticsView();
-    if (target === "team") loadTeamAndDevicesView();
+    const cachedOnly = Boolean(opts.cachedOnly);
+    if (target === "phases") {
+      // Paint immediately in 0ms from already-loaded phases, then refresh silently
+      renderPhasesView();
+      if (!cachedOnly) loadPhases().then(renderPhasesView);
+    }
+    if (target === "assign") loadAssignHub(false, cachedOnly);
+    if (target === "followups") loadFollowupsView(false, cachedOnly);
+    if (target === "analytics") loadAnalyticsView(false, cachedOnly);
+    if (target === "team") loadTeamAndDevicesView(false, cachedOnly);
   }
 
   function closeModals() {
@@ -4141,6 +4333,9 @@
     }
 
     document.querySelectorAll(".nav-item").forEach((link) => {
+      link.addEventListener("mouseenter", () => {
+        if (link.dataset.view) prefetchTabData(link.dataset.view);
+      });
       link.addEventListener("click", (e) => {
         if (isNewTabGesture(e)) return;
         e.preventDefault();
@@ -4418,7 +4613,7 @@
     }
 
     // Smart Call Assignment Hub events
-    if ($("btn-refresh-assign")) $("btn-refresh-assign").onclick = loadAssignHub;
+    if ($("btn-refresh-assign")) $("btn-refresh-assign").onclick = () => loadAssignHub(true);
     if ($("btn-assign-import")) $("btn-assign-import").onclick = () => $("modal-import-csv").classList.remove("hidden");
     if ($("assign-source-pills")) {
       $("assign-source-pills").onclick = (e) => {
@@ -4575,9 +4770,9 @@
     document.querySelectorAll("[data-close-modal]").forEach((b) => (b.onclick = closeModals));
 
     // Secondary view actions
-    $("btn-refresh-followups").onclick = loadFollowupsView;
-    $("btn-refresh-analytics").onclick = loadAnalyticsView;
-    $("btn-refresh-team").onclick = loadTeamAndDevicesView;
+    $("btn-refresh-followups").onclick = () => loadFollowupsView(true);
+    $("btn-refresh-analytics").onclick = () => loadAnalyticsView(true);
+    $("btn-refresh-team").onclick = () => loadTeamAndDevicesView(true);
 
     $("followups-grid").onclick = (e) => {
       const callBtn = e.target.closest("[data-fu-call]");
