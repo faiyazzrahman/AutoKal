@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BluetoothAudio
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Dialpad
@@ -84,6 +85,9 @@ class InCallActivity : ComponentActivity() {
                     answeredAtMs = callState.answeredAtMs,
                     muted = callState.muted,
                     speaker = callState.speaker,
+                    bluetoothAvailable = callState.bluetoothAvailable,
+                    bluetoothActive = callState.bluetoothActive,
+                    audioRouteLabel = callState.audioRouteLabel,
                     onToggleMute = {
                         val next = !callState.muted
                         SimManager.toggleMuteFallback(this, next)
@@ -93,6 +97,9 @@ class InCallActivity : ComponentActivity() {
                         val next = !callState.speaker
                         SimManager.toggleSpeakerFallback(this, next)
                         CallStateHolder.setAudioFlags(speaker = next)
+                    },
+                    onToggleBluetooth = {
+                        AutoKalInCallService.setBluetoothEnabled(!callState.bluetoothActive)
                     },
                     onAnswer = { SimManager.answerCall(this) },
                     onEndCall = {
@@ -121,8 +128,12 @@ private fun InCallScreen(
     answeredAtMs: Long?,
     muted: Boolean,
     speaker: Boolean,
+    bluetoothAvailable: Boolean,
+    bluetoothActive: Boolean,
+    audioRouteLabel: String,
     onToggleMute: () -> Unit,
     onToggleSpeaker: () -> Unit,
+    onToggleBluetooth: () -> Unit,
     onAnswer: () -> Unit,
     onEndCall: () -> Unit,
     onDtmf: (Char) -> Unit,
@@ -219,6 +230,21 @@ private fun InCallScreen(
                         textAlign = TextAlign.Center,
                     )
                 }
+                if (bluetoothActive || speaker) {
+                    Spacer(Modifier.height(10.dp))
+                    Surface(
+                        color = if (bluetoothActive) IndigoAccent.copy(alpha = 0.22f) else AmberWarn.copy(alpha = 0.2f),
+                        shape = RoundedCornerShape(999.dp),
+                    ) {
+                        Text(
+                            text = if (bluetoothActive) "Audio: $audioRouteLabel" else "Audio: Speaker",
+                            color = if (bluetoothActive) Color(0xFFA5B4FC) else AmberWarn,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 11.5.sp,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
+                    }
+                }
             }
 
             // Optional DTMF Keypad
@@ -276,6 +302,14 @@ private fun InCallScreen(
                         active = speaker,
                         onClick = onToggleSpeaker,
                     )
+                    if (bluetoothAvailable) {
+                        CallActionButton(
+                            icon = Icons.Default.BluetoothAudio,
+                            label = if (bluetoothActive) "PC / BT" else "To PC",
+                            active = bluetoothActive,
+                            onClick = onToggleBluetooth,
+                        )
+                    }
                 }
 
                 Spacer(Modifier.height(34.dp))

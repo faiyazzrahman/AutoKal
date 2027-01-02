@@ -21,6 +21,9 @@ data class ActiveCallUiState(
     val answeredAtMs: Long? = null,
     val muted: Boolean = false,
     val speaker: Boolean = false,
+    val bluetoothAvailable: Boolean = false,
+    val bluetoothActive: Boolean = false,
+    val audioRouteLabel: String = "Phone",
 )
 
 data class BridgeUiState(
@@ -101,11 +104,20 @@ object CallStateHolder {
         }
     }
 
-    fun setAudioFlags(muted: Boolean? = null, speaker: Boolean? = null) {
+    fun setAudioFlags(
+        muted: Boolean? = null,
+        speaker: Boolean? = null,
+        bluetoothAvailable: Boolean? = null,
+        bluetoothActive: Boolean? = null,
+        audioRouteLabel: String? = null,
+    ) {
         _call.update { cur ->
             cur.copy(
                 muted = muted ?: cur.muted,
                 speaker = speaker ?: cur.speaker,
+                bluetoothAvailable = bluetoothAvailable ?: cur.bluetoothAvailable,
+                bluetoothActive = bluetoothActive ?: cur.bluetoothActive,
+                audioRouteLabel = audioRouteLabel ?: cur.audioRouteLabel,
             )
         }
     }

@@ -578,7 +578,11 @@ def _build_assignment_filter_params(body: AssignmentFilter) -> list[tuple[str, s
 
 # ── Health & Public Config ────────────────────────────────────────────────────
 
-APK_FILENAME = "AutoKal-Caller-v1.0.2.apk"
+APK_VERSION = "1.0.3"
+APK_FILENAME = f"AutoKal-Caller-v{APK_VERSION}.apk"
+APK_RELEASE_URL = (
+    f"https://github.com/faiyazzrahman/AutoKal/releases/download/v{APK_VERSION}/{APK_FILENAME}"
+)
 
 
 @app.get("/api/health")
@@ -587,20 +591,16 @@ async def health() -> dict[str, Any]:
         "status": "ok",
         "supabase_url": settings.SUPABASE_URL,
         "demo_csv_available": settings.DEMO_CSV_PATH.exists(),
-        "apk_version": "1.0.2",
+        "apk_version": APK_VERSION,
         "apk_download_url": "/api/download/apk",
     }
 
 
 @app.get("/api/download/apk")
 async def download_android_apk():
-    """Download the latest AutoKal Android Caller APK directly from Supabase Storage CDN (or local build)."""
-    if settings.SUPABASE_URL:
-        public_url = (
-            f"{settings.SUPABASE_URL}/storage/v1/object/public/releases/{APK_FILENAME}"
-            f"?download={APK_FILENAME}"
-        )
-        return RedirectResponse(url=public_url, status_code=302)
+    """Download the latest AutoKal Android Caller APK from GitHub Releases CDN (or local build)."""
+    if APK_RELEASE_URL:
+        return RedirectResponse(url=APK_RELEASE_URL, status_code=302)
     local_apk = BASE_DIR / "android_app" / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk"
     if local_apk.exists():
         return FileResponse(
@@ -3403,7 +3403,7 @@ async def bootstrap_workspace(
             "health": {
                 "status": "ok",
                 "demo_csv_available": settings.DEMO_CSV_PATH.exists(),
-                "apk_version": "1.0.2",
+                "apk_version": APK_VERSION,
             },
             "active_phase_id": effective_phase_id,
             "team": team_res.get("members") or [],

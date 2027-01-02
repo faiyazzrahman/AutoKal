@@ -31,6 +31,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Backspace
+import androidx.compose.material.icons.filled.BluetoothAudio
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Dialpad
 import androidx.compose.material.icons.filled.History
@@ -52,6 +53,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -120,6 +122,7 @@ private fun AutoKalRoot(initialDialNumber: String) {
     var isDefaultDialer by remember { mutableStateOf(SimManager.isDefaultDialer(context)) }
     var simSlots by remember { mutableStateOf(SimManager.getActiveSimSlots(context)) }
     var selectedSim by remember { mutableIntStateOf(store.selectedSimSlot) }
+    var autoRouteBluetooth by remember { mutableStateOf(store.autoRouteBluetooth) }
     var recentLogs by remember { mutableStateOf<List<CallLogDto>>(emptyList()) }
     var dialInput by remember { mutableStateOf(initialDialNumber) }
     var feedbackMsg by remember { mutableStateOf<String?>(null) }
@@ -131,6 +134,9 @@ private fun AutoKalRoot(initialDialNumber: String) {
             add(Manifest.permission.ANSWER_PHONE_CALLS)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 add(Manifest.permission.READ_PHONE_NUMBERS)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_CONNECT)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
@@ -280,6 +286,7 @@ private fun AutoKalRoot(initialDialNumber: String) {
                     permsGranted = permsGranted,
                     simSlots = simSlots,
                     selectedSim = selectedSim,
+                    autoRouteBluetooth = autoRouteBluetooth,
                     bridgeRunning = bridge.serviceRunning,
                     realtimeConnected = bridge.realtimeConnected,
                     lastHeartbeat = bridge.lastHeartbeatText,
@@ -289,6 +296,10 @@ private fun AutoKalRoot(initialDialNumber: String) {
                     onSelectSim = { slot ->
                         selectedSim = slot
                         store.selectedSimSlot = slot
+                    },
+                    onToggleAutoRouteBluetooth = { enabled ->
+                        autoRouteBluetooth = enabled
+                        store.autoRouteBluetooth = enabled
                     },
                     onToggleBridge = {
                         if (bridge.serviceRunning) AutoKalBridgeService.stop(context)
@@ -422,6 +433,7 @@ private fun BridgeTab(
     permsGranted: Boolean,
     simSlots: List<SimSlotDto>,
     selectedSim: Int,
+    autoRouteBluetooth: Boolean,
     bridgeRunning: Boolean,
     realtimeConnected: Boolean,
     lastHeartbeat: String,
@@ -429,6 +441,7 @@ private fun BridgeTab(
     onRequestPerms: () -> Unit,
     onRequestDefaultDialer: () -> Unit,
     onSelectSim: (Int) -> Unit,
+    onToggleAutoRouteBluetooth: (Boolean) -> Unit,
     onToggleBridge: () -> Unit,
 ) {
     LazyColumn(
@@ -519,6 +532,36 @@ private fun BridgeTab(
                             )
                         }
                     }
+                }
+            }
+        }
+
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = CardDark), shape = RoundedCornerShape(14.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f).padding(end = 12.dp),
+                    ) {
+                        Icon(Icons.Default.BluetoothAudio, contentDescription = null, tint = IndigoAccent)
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text("Auto-Route Calls to PC / Bluetooth", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Text(
+                                "Routes calls straight to your linked PC (Phone Link) or BT headset when connected. Uses phone earpiece normally when not connected.",
+                                color = TextMuted,
+                                fontSize = 11.5.sp,
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = autoRouteBluetooth,
+                        onCheckedChange = onToggleAutoRouteBluetooth,
+                    )
                 }
             }
         }

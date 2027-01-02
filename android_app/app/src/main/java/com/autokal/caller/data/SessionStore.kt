@@ -42,6 +42,11 @@ class SessionStore(context: Context) {
         get() = prefs.getInt("selected_sim_slot", 0)
         set(value) = prefs.edit().putInt("selected_sim_slot", value).apply()
 
+    /** Auto-route active calls to connected Bluetooth HFP (Windows Phone Link / PC / Headset) when available. */
+    var autoRouteBluetooth: Boolean
+        get() = prefs.getBoolean("auto_route_bluetooth", true)
+        set(value) = prefs.edit().putBoolean("auto_route_bluetooth", value).apply()
+
     val deviceKey: String
         get() {
             var key = prefs.getString("device_key", null)
