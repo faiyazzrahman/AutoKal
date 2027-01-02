@@ -93,6 +93,13 @@ def test_fastapi_routes_and_auth_guards():
     r_index = client.get("/")
     assert r_index.status_code == 200
     assert "AutoKal" in r_index.text
+    assert 'id="phone-setup-banner"' not in r_index.text
+
+    # Every sidebar tab must resolve as its own linkable page (openable in a new tab)
+    for page_path in ("/dialer", "/phases", "/assign", "/followups", "/analytics", "/team"):
+        r_page = client.get(page_path)
+        assert r_page.status_code == 200, f"{page_path} failed"
+        assert f'href="{page_path}"' in r_page.text
 
     r_css = client.get("/static/styles.css")
     assert r_css.status_code == 200

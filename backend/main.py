@@ -3643,6 +3643,12 @@ async def serve_service_worker():
 
 
 @app.get("/")
+@app.get("/dialer")
+@app.get("/phases")
+@app.get("/assign")
+@app.get("/followups")
+@app.get("/analytics")
+@app.get("/team")
 async def serve_index():
     index_path = STATIC_DIR / "index.html"
     if not index_path.exists():

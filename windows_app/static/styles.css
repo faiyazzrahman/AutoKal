@@ -575,8 +575,10 @@ a.btn { text-decoration: none; }
   cursor: pointer;
   font-weight: 600;
   text-align: left;
+  text-decoration: none;
   transition: background 0.16s, color 0.16s, border-color 0.16s;
 }
+a.btn, a.dropdown-item { text-decoration: none; }
 .nav-item:hover { background: var(--glass-hover); color: var(--text); }
 .nav-item.active {
   background: var(--accent-soft);

@@ -122,7 +122,7 @@
     adminScope: "",
     queueCounts: {},
     filtersOpen: false,
-    setupBannerDismissed: false,
+    currentView: "dialer",
     demoCsvAvailable: false,
     assignOverview: null,
     assignSource: "unassigned",
@@ -624,7 +624,6 @@
     state.demoCsvAvailable = Boolean(health.demo_csv_available);
     $("user-name").textContent = me.profile?.full_name || me.email || "Caller";
     $("user-role").textContent = me.profile?.role || "caller";
-    if ($("setup-banner-email")) $("setup-banner-email").textContent = me.email || "your email";
 
     const isAdmin = me.profile?.role === "admin";
     $("nav-label-dialer").textContent = isAdmin ? "Dialer & Leads" : "My Calls";
@@ -730,12 +729,31 @@
   }
 
   async function enterApp() {
+    // Respect direct URL route & optional ?phase=<id> when opening any tab in a new browser tab!
+    const route = parseRouteFromLocation();
+    if (route.phaseId) {
+      if (route.view === "analytics") {
+        state.analyticsPhaseId = route.phaseId;
+        state.analyticsDailyPhaseId = route.phaseId;
+      } else if (route.view === "assign") {
+        state.assignPhaseId = route.phaseId;
+      } else {
+        state.activePhaseId = route.phaseId;
+        localStorage.setItem("autokal_phase_id", String(route.phaseId));
+      }
+    }
+
     // 1. INSTANT HYDRATION (< 20ms): Render last cached workspace snapshot immediately!
     const cachedBoot = loadBootSnapshot();
     let hydratedFromCache = false;
     if (cachedBoot && cachedBoot.me?.profile) {
       applyBootstrapPayload(cachedBoot, true);
       hydratedFromCache = true;
+      if (route.view !== "dialer") {
+        switchView(route.view, { pushUrl: false, skipLoad: true });
+      } else {
+        document.title = VIEW_TITLES.dialer;
+      }
     }
 
     // 2. SINGLE-ROUNDTRIP FRESH SYNC (/api/bootstrap): Revalidate everything in parallel!
@@ -748,6 +766,13 @@
       const boot = await api(`/api/bootstrap?${qs.toString()}`);
       applyBootstrapPayload(boot, !hydratedFromCache);
       saveBootSnapshot(boot);
+      const activeRoute = parseRouteFromLocation();
+      if (activeRoute.view !== "dialer") {
+        switchView(activeRoute.view, { pushUrl: false });
+      } else {
+        state.currentView = "dialer";
+        document.title = VIEW_TITLES.dialer;
+      }
       scheduleProactiveRefresh();
       connectWebSocket();
     } catch (err) {
@@ -856,12 +881,6 @@
     state.devices = devices;
     const sel = $("device-select");
     const prev = state.selectedDeviceId || sel.value;
-
-    const hasOnline = devices.some((d) => d.is_online);
-    const setupBanner = $("phone-setup-banner");
-    if (setupBanner) {
-      setupBanner.classList.toggle("hidden", hasOnline || state.setupBannerDismissed);
-    }
 
     if (!devices.length) {
       sel.innerHTML = '<option value="">No Android phone paired</option>';
@@ -2677,14 +2696,14 @@
             ${p.script_note ? `<div class="phase-card-script"><strong>Script:</strong> ${escapeHtml(p.script_note)}</div>` : ""}
 
             <div class="phase-card-actions">
-              <button class="btn btn-primary btn-xs" data-ph-open="${p.id}" type="button">▶ Open in Dialer</button>
-              <button class="btn btn-outline btn-xs" data-ph-daily="${p.id}" type="button" title="View day-wise unique person progress for this phase">📅 Daily Tracker</button>
+              <a class="btn btn-primary btn-xs" href="/dialer?phase=${p.id}" data-ph-open="${p.id}">▶ Open in Dialer</a>
+              <a class="btn btn-outline btn-xs" href="/analytics?phase=${p.id}" data-ph-daily="${p.id}" title="View day-wise unique person progress for this phase">📅 Daily Tracker</a>
               ${
                 isAdmin
                   ? `
                     <button class="btn btn-outline btn-xs" data-ph-enroll="${p.id}" type="button">+ Add Numbers</button>
                     <button class="btn btn-outline btn-xs" data-ph-next="${p.id}" type="button" title="Create Phase ${p.phase_number + 1} pulling Interested or Retry leads from this phase">⇄ Follow-Up Phase</button>
-                    <button class="btn btn-ghost btn-xs" data-ph-assign="${p.id}" type="button">📋 Assign</button>
+                    <a class="btn btn-ghost btn-xs" href="/assign?phase=${p.id}" data-ph-assign="${p.id}">📋 Assign</a>
                     <button class="btn btn-ghost btn-xs" data-ph-edit="${p.id}" type="button">✎ Edit</button>
                     <button class="btn btn-ghost btn-xs" data-ph-del="${p.id}" type="button" title="Delete phase">🗑</button>
                   `
@@ -3620,20 +3639,79 @@
       .join("");
   }
 
-  // ── Navigation & Modals ─────────────────────────────────────────────────────
+  // ── Navigation, Multi-Page URLs & Modals ────────────────────────────────────
 
-  function switchView(viewName) {
+  const VIEW_ROUTES = {
+    dialer: "/dialer",
+    phases: "/phases",
+    assign: "/assign",
+    followups: "/followups",
+    analytics: "/analytics",
+    team: "/team",
+  };
+
+  const VIEW_TITLES = {
+    dialer: "Dialer & Leads — AutoKal",
+    phases: "Call Phases — AutoKal",
+    assign: "Assign Calls — AutoKal",
+    followups: "Follow-Ups — AutoKal",
+    analytics: "Live Analytics — AutoKal",
+    team: "Team & Devices — AutoKal",
+  };
+
+  function parseRouteFromLocation() {
+    const cleanPath = (window.location.pathname || "/").replace(/\/+$/, "") || "/";
+    const params = new URLSearchParams(window.location.search || "");
+    const phaseRaw = params.get("phase");
+    const phaseId = phaseRaw && Number(phaseRaw) > 0 ? Number(phaseRaw) : null;
+    let view = "dialer";
+    for (const [k, path] of Object.entries(VIEW_ROUTES)) {
+      if (cleanPath === path) {
+        view = k;
+        break;
+      }
+    }
+    return { view, phaseId };
+  }
+
+  function isNewTabGesture(e) {
+    return Boolean(e && (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0));
+  }
+
+  function switchView(viewName, opts = {}) {
+    let target = VIEW_ROUTES[viewName] ? viewName : "dialer";
+    if (target === "assign" && state.profile && !isAdminUser()) {
+      target = "dialer";
+    }
+    state.currentView = target;
+
     document.querySelectorAll(".nav-item").forEach((b) => {
-      b.classList.toggle("active", b.dataset.view === viewName);
+      b.classList.toggle("active", b.dataset.view === target);
     });
     document.querySelectorAll(".view").forEach((v) => {
-      v.classList.toggle("active", v.id === `view-${viewName}`);
+      v.classList.toggle("active", v.id === `view-${target}`);
     });
-    if (viewName === "phases") loadPhases().then(renderPhasesView);
-    if (viewName === "assign") loadAssignHub();
-    if (viewName === "followups") loadFollowupsView();
-    if (viewName === "analytics") loadAnalyticsView();
-    if (viewName === "team") loadTeamAndDevicesView();
+
+    const title = VIEW_TITLES[target] || "AutoKal — Multi-Phase Outbound Caller";
+    document.title = title;
+
+    if (opts.pushUrl !== false) {
+      const basePath = VIEW_ROUTES[target] || "/dialer";
+      const nextUrl = opts.phaseId ? `${basePath}?phase=${opts.phaseId}` : basePath;
+      const curUrl = `${window.location.pathname}${window.location.search}`;
+      if (curUrl !== nextUrl) {
+        try {
+          window.history.pushState({ view: target, phaseId: opts.phaseId || null }, "", nextUrl);
+        } catch (_) {}
+      }
+    }
+
+    if (opts.skipLoad) return;
+    if (target === "phases") loadPhases().then(renderPhasesView);
+    if (target === "assign") loadAssignHub();
+    if (target === "followups") loadFollowupsView();
+    if (target === "analytics") loadAnalyticsView();
+    if (target === "team") loadTeamAndDevicesView();
   }
 
   function closeModals() {
@@ -3918,22 +3996,27 @@
       $("phases-grid").onclick = async (e) => {
         const openBtn = e.target.closest("[data-ph-open]");
         if (openBtn) {
-          state.activePhaseId = Number(openBtn.dataset.phOpen);
+          if (isNewTabGesture(e)) return;
+          e.preventDefault();
+          const pid = Number(openBtn.dataset.phOpen);
+          state.activePhaseId = pid;
           localStorage.setItem("autokal_phase_id", String(state.activePhaseId));
           state.page = 0;
           renderDialerPhasePills();
           renderActivePhaseScript();
-          switchView("dialer");
+          switchView("dialer", { phaseId: pid });
           await Promise.all([loadQueueCounts(), loadLeads()]);
           return;
         }
         const dailyBtn = e.target.closest("[data-ph-daily]");
         if (dailyBtn) {
+          if (isNewTabGesture(e)) return;
+          e.preventDefault();
           const pid = Number(dailyBtn.dataset.phDaily);
           state.analyticsPhaseId = pid;
           state.analyticsDailyPhaseId = pid;
           if ($("analytics-phase-select")) $("analytics-phase-select").value = String(pid);
-          switchView("analytics");
+          switchView("analytics", { phaseId: pid });
           return;
         }
         const enrollBtn = e.target.closest("[data-ph-enroll]");
@@ -3949,8 +4032,11 @@
         }
         const assignBtn = e.target.closest("[data-ph-assign]");
         if (assignBtn) {
-          state.assignPhaseId = Number(assignBtn.dataset.phAssign);
-          switchView("assign");
+          if (isNewTabGesture(e)) return;
+          e.preventDefault();
+          const pid = Number(assignBtn.dataset.phAssign);
+          state.assignPhaseId = pid;
+          switchView("assign", { phaseId: pid });
           return;
         }
         const editBtn = e.target.closest("[data-ph-edit]");
@@ -4054,8 +4140,31 @@
       };
     }
 
-    document.querySelectorAll(".nav-item").forEach((btn) => {
-      btn.onclick = () => switchView(btn.dataset.view);
+    document.querySelectorAll(".nav-item").forEach((link) => {
+      link.addEventListener("click", (e) => {
+        if (isNewTabGesture(e)) return;
+        e.preventDefault();
+        switchView(link.dataset.view);
+      });
+    });
+
+    window.addEventListener("popstate", () => {
+      if ($("app-shell").classList.contains("hidden")) return;
+      const route = parseRouteFromLocation();
+      if (route.phaseId) {
+        if (route.view === "analytics") {
+          state.analyticsPhaseId = route.phaseId;
+          state.analyticsDailyPhaseId = route.phaseId;
+          if ($("analytics-phase-select")) $("analytics-phase-select").value = String(route.phaseId);
+        } else if (route.view === "assign") {
+          state.assignPhaseId = route.phaseId;
+        } else {
+          state.activePhaseId = route.phaseId;
+          localStorage.setItem("autokal_phase_id", String(route.phaseId));
+          renderDialerPhasePills();
+        }
+      }
+      switchView(route.view, { pushUrl: false });
     });
 
     $("device-select").onchange = () => {
@@ -4082,16 +4191,7 @@
     if ($("btn-incoming-speaker")) $("btn-incoming-speaker").onclick = () => sendCallControl("ANSWER_CALL", { speaker: true });
     if ($("btn-incoming-decline")) $("btn-incoming-decline").onclick = () => sendCallControl("REJECT_CALL");
 
-    // Setup Banner, Queue Pills, Admin Scope Pills & Start Calling
-    if ($("btn-dismiss-setup")) {
-      $("btn-dismiss-setup").onclick = () => {
-        state.setupBannerDismissed = true;
-        $("phone-setup-banner").classList.add("hidden");
-      };
-    }
-    if ($("btn-setup-open-devices")) {
-      $("btn-setup-open-devices").onclick = () => switchView("team");
-    }
+    // Queue Pills, Admin Scope Pills & Start Calling
     if ($("btn-toggle-filters")) {
       $("btn-toggle-filters").onclick = () => {
         state.filtersOpen = !state.filtersOpen;
@@ -4100,7 +4200,11 @@
       };
     }
     if ($("btn-quick-assign-tab")) {
-      $("btn-quick-assign-tab").onclick = () => switchView("assign");
+      $("btn-quick-assign-tab").addEventListener("click", (e) => {
+        if (isNewTabGesture(e)) return;
+        e.preventDefault();
+        switchView("assign");
+      });
     }
     if ($("queue-pills")) {
       $("queue-pills").onclick = (e) => {
